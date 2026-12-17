@@ -56,3 +56,4 @@ a verified provider. Game-content tests (`farmverse*.test.ts`,
 checkout and run in the monorepo/integration tree — games are
 published packages, never inbuilt here — so they are excluded from
 `npm test`/CI in this repo.
+
