@@ -17,6 +17,8 @@ import { hashPassword, verifyPassword, newSessionToken, hashToken, newId } from 
 import { handleEconomyRequest } from "../../economy-service/src/index.ts";
 import { RoomCore, decodeMove, encodePing, MSG_PING, MSG_PONG,
   MOVE_LIMITS } from "./room.ts";
+import { healthSummary, logEvent, validateCrashReport } from "./ops.ts";
+import { monetizationStatus, publicMonetizationStatus } from "./monetization.ts";
 export { RoomCore } from "./room.ts";
 import { compileC, compileCpp, compileVisual, validateAsset, GV_HEADER } from "./clogic.ts";
 import { csrfBlocked, isAllowedOrigin, queryTokenAllowed, pruneRateBuckets } from "./security.ts";
@@ -165,6 +167,12 @@ export interface Env {
   /** Economy payment-webhook secret (only used once a real payment
    *  provider is configured; payments stay disabled until then). */
   PAYMENT_WEBHOOK_SECRET?: string;
+  /** Monetization gate (monetization.ts): real-money purchases/payouts
+   *  stay DISABLED unless all three are set (flag + recorded owner
+   *  approval + verified non-test provider). None are set by default. */
+  MONETIZATION_ENABLED?: string;
+  MONETIZATION_OWNER_APPROVED?: string;
+  PAYMENT_PROVIDER?: string;
   /** R2 package storage (bucket gameverse-packages). Optional: when the
    *  binding/bucket is absent every package path falls back to the D1
    *  scene_json payload, so the Worker never breaks without R2. */
@@ -4013,7 +4021,33 @@ export default {
 
     try {
       if (path === "/api/health" && req.method === "GET") {
-        return reply(json({ ok: true, service: "gameverse-api", version: "0.1.0" }));
+        let dbOk = false;
+        try { await env.DB.prepare("SELECT 1 AS ok").first(); dbOk = true; }
+        catch { dbOk = false; }
+        return reply(json(healthSummary({
+          dbOk, roomObjectsOk: env.ROOMS ? true : undefined,
+          version: "0.1.0",
+          monetizationEnabled: monetizationStatus(env).enabled,
+        })));
+      }
+      // Monetization status: public, leaks no config; disabled unless
+      // flag + owner approval + verified provider all present.
+      if (path === "/api/ops/monetization" && req.method === "GET") {
+        return reply(json({ ok: true, monetization: publicMonetizationStatus(env) }));
+      }
+      // Crash-report intake: validated + scrubbed, emitted as one
+      // structured log line (Cloudflare Workers logs). No storage, no
+      // alerting sink is configured yet — see docs/OPS_MONITORING_BACKUP.md.
+      if (path === "/api/ops/crash-report" && req.method === "POST") {
+        const result = validateCrashReport(await body(req));
+        if (!result.ok) return reply(fail(400, "Invalid crash report: " + result.reason));
+        console.log(JSON.stringify(logEvent("error", "client.crash_report", {
+          platform: result.report.platform,
+          appVersion: result.report.appVersion,
+          buildStamp: result.report.buildStamp,
+          message: result.report.message,
+        })));
+        return reply(json({ ok: true, accepted: true, stored: false }, 202));
       }
 
       // Economy routes (single backend): delegate with the request body
