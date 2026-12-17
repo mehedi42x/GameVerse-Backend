@@ -1,0 +1,135 @@
+{
+  "compatibleWith": {
+    "GameVerse-Android": "must stay backward compatible with last shipped APK",
+    "GameVerse-Infrastructure": "staging/production runbooks, auditor dispatch",
+    "GameVerse-SDK": "0.1.0 (.gvpkg format v2 publish gate)",
+    "GameVerse-Web": "Pages and Worker deploy independently; tolerate previous web build"
+  },
+  "extractedFrom": "Gameverse (monorepo) 2026-12-17",
+  "modules": [
+    {
+      "dependsOn": [
+        "shared-types",
+        "database"
+      ],
+      "name": "api-worker",
+      "path": "backend/api-worker/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "database"
+      ],
+      "name": "economy-service",
+      "path": "backend/economy-service/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "room-durable-object"
+      ],
+      "name": "multiplayer-worker",
+      "path": "backend/multiplayer-worker/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "engine-networking"
+      ],
+      "name": "room-durable-object",
+      "path": "backend/room-durable-object/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "database"
+      ],
+      "name": "voice-service",
+      "path": "backend/voice-service/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "game-package",
+        "database"
+      ],
+      "name": "upload-service",
+      "path": "backend/upload-service/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "game-package",
+        "database"
+      ],
+      "name": "queue-consumers",
+      "path": "backend/queue-consumers/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "api-worker",
+        "queue-consumers",
+        "shared-types",
+        "database"
+      ],
+      "name": "admin-service",
+      "path": "apps/admin/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [],
+      "name": "database",
+      "path": "database/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [],
+      "name": "shared-types",
+      "path": "packages/shared-types/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types",
+        "game-sdk"
+      ],
+      "name": "game-package",
+      "path": "packages/game-package/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types"
+      ],
+      "name": "engine-networking",
+      "path": "engine/networking/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [],
+      "name": "docs",
+      "path": "docs/",
+      "version": "0.1.0"
+    },
+    {
+      "dependsOn": [
+        "shared-types"
+      ],
+      "name": "game-sdk",
+      "path": "packages/game-sdk/",
+      "version": "0.1.0"
+    }
+  ],
+  "releaseTagConvention": "v<version>",
+  "repo": "GameVerse Backend",
+  "tagConvention": "<module>/v<version>",
+  "version": "0.1.0",
+  "versioning": "semver-per-module"
+}
