@@ -12,6 +12,8 @@ import {
   validateEmail, validatePassword, validateUsername, validateGameTitle,
   isCharacterType, PLATFORM, validateManifest, PROTECTED_PACKAGE_PATHS,
   proximityVolume, shouldSubscribeVoice,
+  validateCharacterDesign, validateCharacterAnimations,
+  validateActionButtons, PROTECTED_ACTION_BUTTON_IDS,
 } from "../../../packages/shared-types/src/index.ts";
 import { hashPassword, verifyPassword, newSessionToken, hashToken, newId } from "./auth.ts";
 import { handleEconomyRequest } from "../../economy-service/src/index.ts";
@@ -159,6 +161,9 @@ import {
   validateBannerImage, gameBannerR2Key, MAX_BANNER_BYTES,
 } from "./admin-gv.ts";
 export { parseAdminGvPackage, bumpPatchVersion } from "./admin-gv.ts";
+import { buildDeveloperGvAuditZip } from "./developer-gv.ts";
+export { buildStoredZip, buildDeveloperGvAuditZip, crc32 }
+  from "./developer-gv.ts";
 export {
   verifyPackageClient, signaturePolicyDecision,
   isWellFormedPackageSignature, verifyEd25519PackageSignature,
@@ -427,8 +432,27 @@ function publicPublishReview(r: PublishReviewRow) {
     decidedAt: r.decided_at,
   };
 }
-/** SHA-256 of the exact stored scene bytes (the package content hash). */
+/**
+ * The package content hash a publish-gate audit binds to. Normally
+ * the SHA-256 of the exact stored scene bytes. A native v2 .gv
+ * version (payloadFormat 2, admin or developer upload) is served as
+ * the original package bytes from R2, so its content hash is the
+ * package SHA-256 recorded in the stored manifest (and in
+ * game_versions.content_hash — validateVersionForPublish cross-checks
+ * the two, and the manifest's sceneSha256 pins the extracted scene).
+ */
 async function versionContentHash(v: PublishVersionRow): Promise<string> {
+  try {
+    const manifest: unknown = v.manifest_json
+      ? JSON.parse(v.manifest_json) : null;
+    if (typeof manifest === "object" && manifest !== null) {
+      const m = manifest as Record<string, unknown>;
+      if (m.payloadFormat === 2 && typeof m.packageSha256 === "string"
+          && /^[0-9a-f]{64}$/i.test(m.packageSha256)) {
+        return m.packageSha256.toLowerCase();
+      }
+    }
+  } catch { /* fall through to the scene hash */ }
   return sha256Hex(v.scene_json ?? "null");
 }
 /**
@@ -466,6 +490,26 @@ async function validateVersionForPublish(
       ? JSON.parse(version.manifest_json) : null;
     storedScene = version.scene_json ? JSON.parse(version.scene_json) : null;
   } catch { return { ok: false, status: 400, reason: "Stored scene is corrupted" }; }
+  // Native v2 .gv: the content hash covers the package bytes, so pin
+  // the extracted scene separately — a tampered scene_json (served by
+  // the scene endpoint) must not ride on a PASS audit of the package.
+  const manifestRec = (typeof storedManifest === "object"
+      && storedManifest !== null && !Array.isArray(storedManifest))
+    ? storedManifest as Record<string, unknown> : null;
+  if (manifestRec?.payloadFormat === 2) {
+    if (typeof manifestRec.packageSha256 !== "string"
+        || !/^[0-9a-f]{64}$/i.test(manifestRec.packageSha256)) {
+      return { ok: false, status: 409,
+        reason: "Stored native package manifest is missing its package hash; upload a new version" };
+    }
+    if (typeof manifestRec.sceneSha256 === "string"
+        && /^[0-9a-f]{64}$/i.test(manifestRec.sceneSha256)
+        && manifestRec.sceneSha256.toLowerCase()
+          !== await sha256Hex(version.scene_json ?? "null")) {
+      return { ok: false, status: 409,
+        reason: "Stored scene does not match its scene hash; upload a new version" };
+    }
+  }
   const sc = storedScene as { clogic?: { source?: unknown; language?: unknown } } | null;
   if (sc?.clogic?.source) {
     const lang = sc.clogic.language;
@@ -803,7 +847,22 @@ function findProtectedField(
       const inRuntime = allowObjectAnimation && segments[0] === "runtime";
       const runtimeSection = inRuntime ? segments[1] : undefined;
       const inRuntimePlayer = inRuntime && runtimeSection === "player";
-      if (CONTROL_KEYS.has(norm)) {
+      // scene.runtime.character is the one bounded character
+      // declaration: optional speed/scale tuning, design {tint, parts}
+      // and animations {name: {speed, bob, lean, spin, duration}}.
+      // Its subtree may use protected vocabulary (walkSpeed, animation
+      // names/fields) because validateSceneRuntime strictly rejects
+      // every key outside that schema (model/rig/movement/... can
+      // never ride along). Likewise actionButtons[i].animation names
+      // a declared animation; the button schema is strict too.
+      // Manifests (allowObjectAnimation=false) get no exemption.
+      const inRuntimeCharacter = inRuntime
+        && runtimeSection === "character";
+      const isRuntimeCharacterDecl = inRuntime && segments.length === 1
+        && norm === "character";
+      const isRuntimeActionButtonAnimation = inRuntime
+        && runtimeSection === "actionButtons" && norm === "animation";
+      if (CONTROL_KEYS.has(norm) && !inRuntimeCharacter) {
         // Declarative runtime bindings are not control overrides:
         // runtime.hud declares game HUD elements, and
         // runtime.inputActions[i].control names the engine control whose
@@ -864,7 +923,9 @@ function findProtectedField(
           || runtimeSection === "quests"
           || runtimeSection === "dialogues");
       if (PROTECTED_KEYS.has(norm) && !isObjectAnimation
-        && !isObjectAnimationSpeed && !isRuntimeDecl) {
+        && !isObjectAnimationSpeed && !isRuntimeDecl
+        && !isRuntimeCharacterDecl && !inRuntimeCharacter
+        && !isRuntimeActionButtonAnimation) {
         return `${childPath} is protected: Boy/Girl model, rig, movement, `
           + "animation, speed, jump and gravity are platform-controlled and "
           + "cannot be changed by a game. Remove this field.";
@@ -1908,13 +1969,14 @@ export const RUNTIME_INPUT_TRIGGERS = [
 ] as const;
 export const RUNTIME_HUD_KINDS = ["text", "bar", "chip", "counter", "button"] as const;
 /** Default engine buttons: protected, a game may only ADD extra buttons. */
-export const PROTECTED_HUD_BUTTON_IDS = ["jump","run","sit","lie","context","joystick","camera","chat","mic","speaker","settings","exit"] as const;
+export const PROTECTED_HUD_BUTTON_IDS: readonly string[] =
+  PROTECTED_ACTION_BUTTON_IDS;
 export const MAX_RUNTIME_ENTITIES = 2000;
 const RUNTIME_TOP_KEYS = [
   "version", "enabled", "capabilities", "variables", "formulas",
   "player", "entities", "prefabs", "zones", "terrain", "inputActions",
   "hud", "quests", "dialogues", "economy", "events", "multiplayer", "character",
-  "save",
+  "actionButtons", "save",
 ] as const;
 const RUNTIME_PLAYER_KEYS = [
   "health", "stamina", "inventory", "currencies", "tags",
@@ -2543,14 +2605,18 @@ export function validateSceneRuntime(runtime: unknown): string | null {
     }
   }
   if (rt.character !== undefined) {
-    // Optional developer tuning; absent fields keep platform
-    // defaults (walk 4.2, sprint 6, scale 1). Model/rig/animation
-    // and default buttons stay protected.
+    // Optional developer tuning + declarative design/animations;
+    // absent fields keep platform defaults (walk 4.2, sprint 6,
+    // scale 1, protected Boy/Girl look/animation). Model/rig/
+    // movement and default buttons stay protected: design is
+    // tint + bounded primitive parts, animations are bounded
+    // speed/bob/lean/spin/duration tuning only.
     if (!isRecord(rt.character)) return "scene.runtime.character must be an object";
     for (const key of Object.keys(rt.character)) {
-      if (!["walkSpeed", "sprintSpeed", "scale"].includes(key)) {
+      if (!["walkSpeed", "sprintSpeed", "scale", "design",
+        "animations"].includes(key)) {
         return `scene.runtime.character.${key} is not allowed `
-          + "(walkSpeed, sprintSpeed, scale only)";
+          + "(walkSpeed, sprintSpeed, scale, design, animations only)";
       }
     }
     const ranges: Record<string, [number, number]> = {
@@ -2562,6 +2628,17 @@ export function validateSceneRuntime(runtime: unknown): string | null {
         return `scene.runtime.character.${field} must be a number ${lo}-${hi}`;
       }
     }
+    const designErr = validateCharacterDesign(rt.character.design);
+    if (designErr) return designErr;
+    const animErr = validateCharacterAnimations(rt.character.animations);
+    if (animErr) return animErr;
+  }
+  if (rt.actionButtons !== undefined) {
+    // Extra developer buttons only; protected default ids
+    // (jump/run/sit/lie/context/joystick/camera/chat/mic/speaker/
+    // settings/exit) are rejected by the shared validator.
+    const btnErr = validateActionButtons(rt.actionButtons);
+    if (btnErr) return btnErr;
   }
   if (rt.hud !== undefined) {
     if (!isRecord(rt.hud)) return "scene.runtime.hud must be an object";
@@ -2591,7 +2668,7 @@ export function validateSceneRuntime(runtime: unknown): string | null {
           }
         }
         if (!rtId(el.id)) return `${at}.id must be an id of 1-64 characters`;
-        if ((PROTECTED_HUD_BUTTON_IDS as readonly string[]).includes(el.id)) {
+        if (PROTECTED_HUD_BUTTON_IDS.includes(normalizeKey(el.id))) {
           return `${at}.id "${el.id}" is a protected default button; `
             + "default buttons cannot be changed, only extra buttons added";
         }
@@ -3417,6 +3494,7 @@ interface GameRow {
   id: string; developer_id: string; title: string; status: string;
   current_version_id: string | null; max_players: number;
   thumbnail_url?: string | null;
+  category?: string; description?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -4127,13 +4205,15 @@ export default {
     const maxBodyBytes = path.endsWith("/audit/submit")
       ? MAX_AUDIT_SUBMIT_BODY_BYTES
       : path === "/api/admin/gv-upload"
+          || path === "/api/developer/gv-upload"
         ? MAX_ADMIN_GV_BYTES + MAX_BANNER_BYTES + 1024 * 1024 : 3_000_000;
     if (clen > maxBodyBytes) return reply(fail(413, "Request body too large"));
     const clientIp = req.headers.get("cf-connecting-ip") ?? "unknown";
     const sensitive = path.startsWith("/api/auth/") || path.includes("/clogic/")
       || path.endsWith("/versions") || path.includes("/chat")
       || path === "/api/audit/callback" || path.endsWith("/audit/submit")
-      || path === "/api/admin/gv-upload";
+      || path === "/api/admin/gv-upload"
+      || path === "/api/developer/gv-upload";
     if (sensitive && req.method === "POST"
         && rateLimited(`${clientIp}:${path}`, path.startsWith("/api/auth/") ? 30 : 60, 60_000))
       return reply(fail(429, "Too many requests. Slow down and try again."));
@@ -6254,6 +6334,510 @@ export default {
             sizeBytes: valid.sizeBytes, sha256, r2Key, createdAt: null,
           },
           deduplicated: false }, 201));
+      }
+
+      // ---- Developer .gv upload (public, audit-protected) -------------
+      // POST /api/developer/gv-upload  multipart/form-data:
+      //   package: .gv file (required), gameId?: update this game,
+      //   banner?: PNG/JPEG/WebP image (max 5MB; required for a NEW
+      //   game, optional when updating), title?/description?/
+      //   category?/version?: catalogue overrides (title required
+      //   from form or manifest for a NEW game).
+      // Any signed-in developer_enabled = 1 user (admins too). Unlike
+      // the admin lane this NEVER goes live on upload: the version
+      // lands in_review, the game status/current_version are
+      // untouched, and an auditor job bound to the new version id +
+      // content hash is created (and dispatched when configured)
+      // from a synthesised ZIP of the decoded package
+      // (developer-gv.ts). Publishing still needs that audit to PASS
+      // plus admin approval (0022 gate). Audit protection is
+      // mandatory: no R2 PACKAGES storage, or a failed audit-archive /
+      // audit-job write, fails the whole upload closed (503) and
+      // rolls back the version/game rows and R2 objects best-effort.
+      // Container integrity + scene validation + clogic compile/scan
+      // are the same checks as the admin lane; blocked/invalid
+      // uploads create nothing.
+      if (path === "/api/developer/gv-upload" && req.method === "POST") {
+        const user = await currentUser(req, env);
+        if (!user) return reply(fail(401, "Not signed in"));
+        const isAdmin = user.is_admin === 1;
+        if (user.developer_enabled !== 1 && !isAdmin) {
+          return reply(fail(403, "Enable developer access first"));
+        }
+        let form: FormData;
+        try { form = await req.formData(); } catch {
+          return reply(fail(400,
+            "Send the .gv file as multipart/form-data field \"package\""));
+        }
+        const file = form.get("package") ?? form.get("file");
+        if (!(file instanceof File)) {
+          return reply(fail(400,
+            "multipart field \"package\" (.gv file) is required"));
+        }
+        const field = (name: string): string | null => {
+          const v = form.get(name);
+          return (typeof v === "string" && v.trim() !== "") ? v.trim() : null;
+        };
+        // Optional banner: magic-byte validated before anything is
+        // written. A 0-byte file part counts as "no banner chosen".
+        const bannerField = form.get("banner");
+        let banner: { bytes: Uint8Array; contentType: string } | null = null;
+        if (bannerField !== null && bannerField !== "") {
+          if (!(bannerField instanceof File)) {
+            return reply(fail(400,
+              "multipart field \"banner\" must be an image file"));
+          }
+          if (bannerField.size > 0) {
+            const bannerBytes = new Uint8Array(
+              await bannerField.arrayBuffer());
+            const check = validateBannerImage(bannerBytes);
+            if (!check.ok) return reply(fail(check.status, check.error));
+            banner = { bytes: bannerBytes, contentType: check.contentType };
+          }
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const parsed = await parseAdminGvPackage(bytes, file.name);
+        if (!parsed.ok) return reply(fail(parsed.status, parsed.error));
+        const pkg = parsed.pkg;
+
+        let sceneObj: Record<string, unknown>;
+        try {
+          const sceneJson: unknown = JSON.parse(pkg.sceneText);
+          if (typeof sceneJson !== "object" || sceneJson === null
+              || Array.isArray(sceneJson)) throw new Error("not an object");
+          sceneObj = sceneJson as Record<string, unknown>;
+        } catch {
+          return reply(fail(400,
+            "Entry scene in the .gv file is not valid JSON"));
+        }
+        // Uncompiled logic gets compiled+scanned here (same as admin
+        // lane and Studio deploy); blocked code is never stored.
+        const clogic = sceneObj.clogic as
+          { source?: unknown; language?: unknown; program?: unknown }
+          | undefined;
+        if (clogic?.source && !clogic.program) {
+          const language = clogic.language === "cpp" ? "cpp"
+            : clogic.language === "visual" ? "visual" : "c";
+          const src = language === "visual"
+            ? JSON.stringify(clogic.source) : String(clogic.source);
+          const compiled = language === "cpp" ? compileCpp(src)
+            : language === "visual"
+              ? compileVisual(clogic.source as never) : compileC(src);
+          if (!compiled.ok) {
+            return reply(json({ ok: false,
+              error: "Game logic in the .gv file failed the security scan; nothing was uploaded",
+              errors: compiled.errors, flags: compiled.flags }, 400));
+          }
+          sceneObj = { ...sceneObj, clogic: { language,
+            source: language === "visual" ? src : clogic.source,
+            program: compiled.program,
+            sourceHash: await sha256Hex(src) } };
+        }
+        const sceneErr = validateScene(sceneObj);
+        if (sceneErr) {
+          return reply(fail(400, `Invalid scene in .gv file: ${sceneErr}`));
+        }
+        sceneObj = normalizeSceneSystems(sceneObj);
+        const sceneJson = JSON.stringify(sceneObj);
+        const sceneBytes = new TextEncoder().encode(sceneJson).length;
+        if (sceneBytes > MAX_SCENE_BYTES) {
+          return reply(fail(413, "Scene in the .gv file is over 2MB"));
+        }
+
+        // Resolve the game: explicit gameId, else the manifest gameId
+        // when that game already exists, else a brand-new draft game
+        // owned by the caller. An existing game must be the caller's
+        // own (admins may update any game).
+        const wantedGameId = field("gameId");
+        let game: GameRow | null = null;
+        if (wantedGameId) {
+          game = await env.DB.prepare("SELECT * FROM games WHERE id = ?")
+            .bind(wantedGameId).first<GameRow>();
+          if (!game) return reply(fail(404, "Game not found"));
+        } else if (pkg.manifestGameId) {
+          game = await env.DB.prepare("SELECT * FROM games WHERE id = ?")
+            .bind(pkg.manifestGameId).first<GameRow>();
+        }
+        if (game && game.developer_id !== user.id && !isAdmin) {
+          return reply(fail(403,
+            "You can only upload .gv versions for your own games"));
+        }
+        if (game && game.status === "taken_down" && !isAdmin) {
+          return reply(fail(403,
+            "This game was taken down by moderation"));
+        }
+        const isNewGame = !game;
+        // Owner rule: a new post needs a title AND a banner. Title
+        // comes from the form or the package manifest (never invented
+        // from the filename); banner is the uploaded image.
+        const formTitle = field("title");
+        if (isNewGame && !formTitle && !pkg.title) {
+          return reply(fail(400,
+            "A title is required for a new game (form field \"title\" or a title in the .gv manifest)"));
+        }
+        if (isNewGame && !banner) {
+          return reply(fail(400,
+            "A banner image is required for a new game (multipart field \"banner\")"));
+        }
+        const title = formTitle ?? (game ? game.title : null)
+          ?? pkg.title as string;
+        const titleErr = validateGameTitle(title);
+        if (titleErr) return reply(fail(400, titleErr));
+        let category = field("category") ?? pkg.category
+          ?? game?.category ?? "adventure";
+        const catRow = await env.DB.prepare(
+          "SELECT slug FROM game_categories WHERE slug = ?",
+        ).bind(category).first<{ slug: string }>().catch(() => null);
+        if (!catRow) category = "adventure";
+        const maxPlayers = pkg.maxPlayers ?? game?.max_players ?? 20;
+        const description = field("description")?.slice(0, 2000) ?? null;
+        if (!game) {
+          game = { id: newId(), developer_id: user.id, title,
+            status: "draft", current_version_id: null,
+            max_players: maxPlayers, thumbnail_url: null,
+            category, description: description ?? "" };
+        }
+        const previousBannerUrl = game.thumbnail_url ?? null;
+        const previousGameStatus = game.status;
+
+        // Version: form override, else manifest, else 1.0.0; an
+        // existing version number is never overwritten (patch bump).
+        let version = field("version") ?? pkg.version ?? "1.0.0";
+        if (!VERSION_RE.test(version)) {
+          return reply(fail(400, "version must look like 1.0.0"));
+        }
+        const { results: existingRows } = await env.DB.prepare(
+          "SELECT version FROM game_versions WHERE game_id = ?",
+        ).bind(game.id).all<{ version: string }>();
+        const existing = new Set(
+          (existingRows ?? []).map((r) => r.version));
+        const requestedVersion = version;
+        for (let i = 0; existing.has(version) && i < 1000; i++) {
+          version = bumpPatchVersion(version);
+        }
+        if (existing.has(version)) {
+          return reply(fail(409, "Could not find a free version number"));
+        }
+
+        // Audit protection is mandatory, and the audit archive lives
+        // in R2: without PACKAGES there is no safe upload. Fail
+        // closed BEFORE inserting any row.
+        if (!env.PACKAGES) {
+          return reply(fail(503,
+            "Package/audit storage is not configured (R2 PACKAGES binding missing); nothing was uploaded"));
+        }
+        const packages = env.PACKAGES;
+        const packageSha256 = await sha256BytesHex(bytes);
+        const sceneSha256 = await sha256Hex(sceneJson);
+        const gvR2Key = `games/${game.id}/versions/${version}/package.gv`;
+        const versionId = newId();
+        const jobId = newId();
+        const submissionId = newId();
+        const warnings = [...pkg.warnings];
+        let storedOriginal = false;
+        let bannerStored = false;
+        let bannerBackup: { bytes: Uint8Array; contentType: string }
+          | null = null;
+        let auditZipKey: string | null = null;
+        let auditZipStored = false;
+        let rowsInserted = false;
+        // Best-effort rollback: rows, thumbnail pointer, R2 objects.
+        // An overwritten banner is restored from the backup read
+        // before the overwrite when one existed.
+        const rollback = async () => {
+          if (rowsInserted) {
+            try {
+              await env.DB.prepare(
+                "DELETE FROM game_versions WHERE id = ?",
+              ).bind(versionId).run();
+            } catch { /* best-effort */ }
+            try {
+              if (isNewGame) {
+                await env.DB.prepare("DELETE FROM games WHERE id = ?")
+                  .bind(game.id).run();
+              } else if (banner) {
+                await env.DB.prepare(
+                  "UPDATE games SET thumbnail_url = ? WHERE id = ?",
+                ).bind(previousBannerUrl, game.id).run();
+              }
+            } catch { /* best-effort */ }
+          }
+          if (auditZipStored && auditZipKey) {
+            try { await packages.delete(auditZipKey); } catch { /* */ }
+          }
+          if (storedOriginal) {
+            try { await packages.delete(gvR2Key); } catch { /* */ }
+          }
+          if (bannerStored) {
+            try {
+              if (bannerBackup) {
+                await packages.put(gameBannerR2Key(game.id),
+                  bannerBackup.bytes, { httpMetadata: {
+                    contentType: bannerBackup.contentType } });
+              } else {
+                await packages.delete(gameBannerR2Key(game.id));
+              }
+            } catch { /* best-effort */ }
+          }
+        };
+
+        // Original bytes to R2 (native v2 is later served as-is once
+        // published; v1/bare-scene serve the extracted scene payload).
+        try {
+          await packages.put(gvR2Key, bytes, {
+            httpMetadata: { contentType: "application/octet-stream" },
+          });
+          storedOriginal = true;
+        } catch (e) {
+          console.error("Developer .gv R2 put failed", e);
+        }
+        const payloadFormat = (pkg.formatVersion === 2 && storedOriginal)
+          ? 2 : 1;
+        const contentHash = payloadFormat === 2
+          ? packageSha256 : sceneSha256;
+        const packageSize = payloadFormat === 2
+          ? bytes.length : sceneBytes;
+        const manifest = {
+          title, version, category, maxPlayers,
+          description: description ?? game.description ?? "",
+          entryScene: pkg.entryScene,
+          formatVersion: pkg.formatVersion,
+          payloadFormat,
+          developerGvUpload: true,
+          auditRequired: true,
+          packageSha256,
+          sceneSha256,
+          offlineSupported: true,
+          characterSystem: { protected: true,
+            characters: ["boy", "girl"],
+            movement: "platform-controlled",
+            animation: "platform-controlled" },
+        };
+
+        // Banner to R2 before the rows (mirror admin lane). For an
+        // existing game the thumbnail pointer updates immediately —
+        // a banner is catalogue artwork, not gameplay content — while
+        // status/current_version/title stay exactly as they were
+        // until the version is audited, approved and published.
+        let bannerUrl = previousBannerUrl;
+        if (banner) {
+          if (!isNewGame && previousBannerUrl) {
+            try {
+              const old = await packages.get(gameBannerR2Key(game.id));
+              if (old) {
+                const oldBytes = typeof old.arrayBuffer === "function"
+                  ? new Uint8Array(await old.arrayBuffer())
+                  : (old.body instanceof Uint8Array ? old.body : null);
+                if (oldBytes) {
+                  bannerBackup = { bytes: oldBytes,
+                    contentType: old.httpMetadata?.contentType
+                      ?? "application/octet-stream" };
+                }
+              }
+            } catch { /* no backup: rollback deletes the new banner */ }
+          }
+          try {
+            await packages.put(gameBannerR2Key(game.id), banner.bytes, {
+              httpMetadata: { contentType: banner.contentType },
+            });
+            bannerStored = true;
+          } catch (e) {
+            console.error("Developer .gv banner R2 put failed", e);
+            await rollback();
+            return reply(fail(503,
+              "Banner could not be stored; nothing was uploaded"));
+          }
+          const bannerHash = await sha256BytesHex(banner.bytes);
+          bannerUrl = `${url.origin}/api/games/`
+            + `${encodeURIComponent(game.id)}/banner`
+            + `?v=${bannerHash.slice(0, 12)}`;
+        }
+
+        try {
+          await env.DB.batch([
+            ...(isNewGame ? [env.DB.prepare(
+              `INSERT INTO games
+                 (id, developer_id, title, description, category,
+                  max_players, thumbnail_url)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ).bind(game.id, user.id, title, description ?? "", category,
+              maxPlayers, bannerUrl)] : []),
+            env.DB.prepare(
+              `INSERT INTO game_versions
+                 (id, game_id, version, package_r2_key, manifest_json,
+                  scene_json, status, content_hash, package_size,
+                  engine_version, min_runtime_version, offline_supported,
+                  validation_report)
+               VALUES (?, ?, ?, ?, ?, ?, 'in_review', ?, ?, ?, ?, 1, ?)`,
+            ).bind(versionId, game.id, version,
+              storedOriginal ? gvR2Key : null,
+              JSON.stringify(manifest), sceneJson, contentHash,
+              packageSize, ENGINE_VERSION, RUNTIME_VERSION,
+              JSON.stringify({ ok: true,
+                source: "developer-gv-upload",
+                formatVersion: pkg.formatVersion, packageSha256,
+                audit: "pending", auditRequired: true,
+                warnings: pkg.warnings })),
+            ...(!isNewGame && banner ? [env.DB.prepare(
+              `UPDATE games SET thumbnail_url = ?,
+                 updated_at = datetime('now') WHERE id = ?`,
+            ).bind(bannerUrl, game.id)] : []),
+          ]);
+          rowsInserted = true;
+        } catch (e) {
+          console.error("Developer .gv version insert failed", e);
+          // A sequential fake/partial batch may have landed rows.
+          rowsInserted = true;
+          await rollback();
+          if (/UNIQUE/i.test(String(e))) {
+            return reply(fail(409,
+              `Version ${version} already exists for this game; nothing was uploaded`));
+          }
+          return reply(fail(503,
+            "Upload could not be stored; nothing was uploaded"));
+        }
+
+        // ---- Mandatory audit job, bound to version + content hash --
+        const config = resolveAuditorConfig(env);
+        const policyVersion = resolveAuditorPolicyVersion(env);
+        const initialAuditStatus = config.enabled
+          ? "queued" : "queued_disabled";
+        const storedSourceUrl = `/api/audit/source/${jobId}`;
+        let auditZipSha256: string;
+        try {
+          const auditZip = buildDeveloperGvAuditZip({
+            manifest, sceneJson, packageSha256,
+            formatVersion: pkg.formatVersion,
+            assetCount: pkg.assetCount, warnings: pkg.warnings,
+          });
+          auditZipSha256 = await auditArchiveSha256(auditZip);
+          auditZipKey = auditSourceR2Key(
+            game.id, jobId, auditZipSha256, "gv-source.zip");
+          await packages.put(auditZipKey, auditZip, {
+            httpMetadata: { contentType: "application/zip" },
+            customMetadata: { gameId: game.id, jobId,
+              sha256: auditZipSha256, name: "gv-source.zip",
+              format: "zip" },
+          });
+          auditZipStored = true;
+          await env.DB.prepare(
+            `INSERT INTO audit_jobs
+               (id, game_id, developer_id, source_url, status,
+                source_kind, source_sha256, source_r2_key, source_name,
+                source_format, source_size_bytes, submission_id,
+                status_detail, policy_version, version_id,
+                version_content_hash)
+             VALUES (?, ?, ?, ?, ?, 'archive', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).bind(jobId, game.id, game.developer_id, storedSourceUrl,
+            initialAuditStatus, auditZipSha256, auditZipKey,
+            "gv-source.zip", "zip", auditZip.length, submissionId,
+            initialAuditStatus, policyVersion, versionId,
+            contentHash).run();
+        } catch (e) {
+          console.error("Developer .gv audit setup failed", e);
+          await rollback();
+          if (isMissingTable(e) || /no such column/i.test(String(e))) {
+            return reply(fail(503,
+              "Source audits are not available yet (migration 0020/0021/0022 pending); nothing was uploaded"));
+          }
+          return reply(fail(503,
+            "Audit could not be started for this upload; nothing was uploaded"));
+        }
+
+        // Dispatch exactly like audit/submit's archive path. A
+        // dispatch failure keeps the in_review version + queued job
+        // (status dispatch_failed); it never publishes anything.
+        let dispatched = false;
+        let auditStatus: string = initialAuditStatus;
+        if (config.enabled) {
+          const callbackUrl = resolveAuditorCallbackUrl(env, url.origin);
+          let dispatchSourceUrl = storedSourceUrl;
+          if (callbackUrl) {
+            const token = await createAuditSourceDownloadToken(
+              env.AUDITOR_CALLBACK_SECRET as string, jobId);
+            dispatchSourceUrl = auditSourceDownloadUrl(
+              new URL(callbackUrl).origin, jobId, token);
+          }
+          const result = callbackUrl
+            ? await dispatchAuditJob(env, {
+                sourceUrl: dispatchSourceUrl, jobId, callbackUrl,
+                submissionId,
+                sourceObjectKey: auditZipKey ?? "",
+                sourceSha256: auditZipSha256,
+                policyVersion })
+            : { ok: false as const, disabled: false as const,
+                attempts: 0, category: "config" as const,
+                reason: "AUDITOR_CALLBACK_URL is not a valid https URL" };
+          dispatched = result.ok;
+          auditStatus = result.ok ? "dispatched" : "dispatch_failed";
+          if (!result.ok) {
+            warnings.push(
+              "Audit dispatch failed; the version stays in review and is not live");
+          }
+          try {
+            await env.DB.prepare(
+              `UPDATE audit_jobs
+                  SET status = ?, error = ?,
+                      dispatched_at = CASE WHEN ? = 1
+                        THEN datetime('now') ELSE dispatched_at END,
+                      updated_at = datetime('now')
+                WHERE id = ?`,
+            ).bind(auditStatus,
+              result.ok ? null : sanitizeAuditText(
+                `[${result.category}] ${result.reason}`, 500),
+              result.ok ? 1 : 0, jobId).run();
+          } catch (e) {
+            console.error("Developer .gv audit status update failed", e);
+          }
+          try {
+            await env.DB.prepare(
+              `UPDATE audit_jobs
+                  SET status_detail = ?, dispatch_attempts = ?,
+                      dispatch_error_category = ?
+                WHERE id = ?`,
+            ).bind(auditStatus, result.attempts,
+              result.ok ? null : result.category, jobId).run();
+          } catch { /* pre-0021 tracking columns */ }
+        } else {
+          warnings.push(
+            "Source auditor is not configured on this server; the audit job is queued_disabled and this version cannot publish until the auditor is enabled, passes, and an admin approves");
+        }
+        if (payloadFormat === 1) {
+          await putPackageToR2(env, game.id, version, sceneJson);
+        }
+        await auditLog(env, user.id, "developer.gv_upload", "game",
+          game.id,
+          `${title} v${version} (${file.name}, format ${pkg.formatVersion}, audit ${auditStatus} job ${jobId})`)
+          .catch(() => {});
+        let job: AuditJobRow | null = null;
+        try {
+          job = await env.DB.prepare(
+            "SELECT * FROM audit_jobs WHERE id = ?",
+          ).bind(jobId).first<AuditJobRow>();
+        } catch { /* response below is built from known state */ }
+        return reply(json({ ok: true, published: false, live: false,
+          status: "in_review",
+          audit: { jobId, status: job?.status ?? auditStatus,
+            enabled: config.enabled, dispatched,
+            versionId, versionContentHash: contentHash,
+            sourceSha256: auditZipSha256,
+            job: job ? publicAuditJob(job) : null },
+          game: { id: game.id,
+            title: isNewGame ? title : game.title,
+            uploadedTitle: title,
+            status: previousGameStatus, isNew: isNewGame,
+            updatedExisting: !isNewGame, bannerUrl },
+          version: { id: versionId, version, status: "in_review",
+            requestedVersion,
+            versionAdjusted: version !== requestedVersion,
+            formatVersion: pkg.formatVersion, payloadFormat,
+            entryScene: pkg.entryScene, contentHash, packageSize,
+            packageSha256, assetCount: pkg.assetCount,
+            storedOriginal },
+          message: config.enabled
+            ? "Uploaded for review — not live yet. The source audit must PASS and an admin must approve before this version can be published."
+            : "Uploaded for review — not live yet. The source auditor is not configured on this server, so the audit is queued_disabled; this version cannot be published until the auditor is enabled, passes, and an admin approves.",
+          warnings }, 201));
       }
 
       // ---- Source auditor (migrations 0020+0021, see auditor.ts) -----

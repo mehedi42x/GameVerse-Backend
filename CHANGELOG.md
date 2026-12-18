@@ -3,6 +3,26 @@
 Per-module entries; tag `<module>/v<version>` (see docs/VERSIONING.md).
 
 ## Unreleased
+- Developer .gv upload: POST /api/developer/gv-upload (any
+  developer_enabled user; admins too) accepts a compiled .gv but
+  never publishes it directly — the version lands in_review (new
+  games stay draft and require title + banner; existing games keep
+  status/current_version), and an auditor job bound to the version
+  id + content hash is created automatically from a synthesised ZIP
+  of the decoded package (manifest/scene/logic source) and
+  dispatched when the auditor is configured. Publish still requires
+  audit PASS + admin approval; no R2/audit storage fails closed
+  (503, nothing created). Native v2 content hash is the package
+  SHA-256 in the publish gate, with the scene hash pinned in the
+  manifest.
+- Admin direct .gv upload: POST /api/admin/gv-upload (admin session
+  only) publishes a compiled .gv live immediately — no audit, no
+  compile, no publish review. Native v2 bytes served from R2 as-is;
+  v1/bare-scene uploads serve the extracted scene. Version auto-bumps
+  on collision; container hash + scene validation still enforced.
+- Package extension renamed `.gvpkg` -> `.gv` (same container/magic;
+  legacy `.gvpkg` files keep loading/uploading). New builds/uploads
+  use `.gv`; Termux compile supported (stdlib-only builder).
 - Production-readiness audit (local, no deploy): monetization gate
   now enforced on gv-purchase-order/payment-webhook/payouts-request/
   forward payout transitions (was module-only); voice-service treats
