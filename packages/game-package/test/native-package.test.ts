@@ -1,43 +1,48 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
 import {
   convertScenePackage, parseNativePackage, buildNativePackage,
   isNativePackage, NATIVE_PACKAGE_MAGIC,
 } from "../src/native.ts";
 import type { ConvertedScenePackage } from "../src/native.ts";
+import { gamePath, gameTest } from "../../../test-support/games-dir.ts";
 
-const ROOT = join(import.meta.dirname, "..", "..", "..");
+// Game packages live in the sibling games checkout (see
+// test-support/games-dir.ts), not in this repo. Version/maxPlayers are
+// asserted against each game's own manifest below, never pinned here:
+// a new game publish must not break the backend test suite.
 const GAMES = [
-  { dir: "games/farmverse", gameId: "farmverse", version: "2.9.3", maxPlayers: 6 },
-  { dir: "games/parkour-adventure", gameId: "parkour-adventure", version: "1.2.1", maxPlayers: 20 },
-  { dir: "games/egg-heist", gameId: "egg-heist", version: "1.0.0", maxPlayers: 20 },
+  { dir: "farmverse", gameId: "farmverse" },
+  { dir: "parkour-adventure", gameId: "parkour-adventure" },
+  { dir: "egg-heist", gameId: "egg-heist" },
 ];
 
 async function convert(dir: string): Promise<ConvertedScenePackage> {
-  const manifestBytes = readFileSync(join(ROOT, dir, "manifest.json"));
+  const manifestBytes = readFileSync(gamePath(dir, "manifest.json"));
   const legacyManifest = JSON.parse(manifestBytes.toString("utf8"));
   const extraFiles = new Map<string, Uint8Array>();
   for (const name of ["thumbnail.webp", "thumbnail.png"]) {
-    const p = join(ROOT, dir, name);
+    const p = gamePath(dir, name);
     if (existsSync(p)) { extraFiles.set(name, readFileSync(p)); break; }
   }
   return convertScenePackage({
-    gameIdHint: dir.split("/").pop()!,
+    gameIdHint: dir,
     legacyManifest,
     legacyManifestBytes: new Uint8Array(manifestBytes),
-    sceneBytes: new Uint8Array(readFileSync(join(ROOT, dir, "scene.json"))),
+    sceneBytes: new Uint8Array(readFileSync(gamePath(dir, "scene.json"))),
     extraFiles,
   });
 }
 
 for (const game of GAMES) {
-  test(`converts ${game.dir} losslessly and round-trips`, async () => {
+  gameTest(`converts ${game.dir} losslessly and round-trips`, async () => {
     const built = await convert(game.dir);
+    const sourceManifest = JSON.parse(
+      readFileSync(gamePath(game.dir, "manifest.json"), "utf8"));
     assert.equal(built.manifest.gameId, game.gameId);
-    assert.equal(built.manifest.version, game.version);
-    assert.equal(built.manifest.maxPlayers, game.maxPlayers);
+    assert.equal(built.manifest.version, sourceManifest.version);
+    assert.equal(built.manifest.maxPlayers, sourceManifest.maxPlayers);
     assert.equal(built.manifest.formatVersion, 2);
     assert.ok(isNativePackage(built.bytes));
     assert.deepEqual([...built.bytes.subarray(0, 8)], [...NATIVE_PACKAGE_MAGIC]);
@@ -46,7 +51,7 @@ for (const game of GAMES) {
     const parsed = await parseNativePackage(built.bytes);
     assert.equal(parsed.ok, true, JSON.stringify(parsed.report));
     // Scene bytes are embedded verbatim — never re-serialized.
-    const sceneOnDisk = readFileSync(join(ROOT, game.dir, "scene.json"));
+    const sceneOnDisk = readFileSync(gamePath(game.dir, "scene.json"));
     assert.deepEqual(Buffer.from(parsed.files.get("scene.json")!), sceneOnDisk);
     assert.equal(parsed.manifest?.legacy.title, built.manifest.legacy.title);
     const decl = parsed.declarations as Record<string, any>;
@@ -57,15 +62,15 @@ for (const game of GAMES) {
   });
 }
 
-test("conversion is deterministic (byte-identical, same contentHash)", async () => {
-  const a = await convert("games/egg-heist");
-  const b = await convert("games/egg-heist");
+gameTest("conversion is deterministic (byte-identical, same contentHash)", async () => {
+  const a = await convert("egg-heist");
+  const b = await convert("egg-heist");
   assert.deepEqual(a.bytes, b.bytes);
   assert.equal(a.sha256, b.sha256);
 });
 
-test("binary container beats v1 base64 size for a thumbnail package", async () => {
-  const built = await convert("games/farmverse");
+gameTest("binary container beats v1 base64 size for a thumbnail package", async () => {
+  const built = await convert("farmverse");
   const rawTotal = built.assets.reduce((n, a) => n + a.size, 0);
   // v1 would pay ~33% base64 overhead on every file; v2 overhead is the
   // header/table/manifest/declarations/index/trailer only.
@@ -73,8 +78,8 @@ test("binary container beats v1 base64 size for a thumbnail package", async () =
     `v2 ${built.bytes.length} vs raw ${rawTotal}`);
 });
 
-test("farm declarations carry systems/interactions/logic, cpp not embedded", async () => {
-  const built = await convert("games/farmverse");
+gameTest("farm declarations carry systems/interactions/logic, cpp not embedded", async () => {
+  const built = await convert("farmverse");
   const decl = built.declarations as Record<string, any>;
   assert.ok(decl.systems.growGrid);
   assert.ok(decl.interactions);
@@ -83,14 +88,14 @@ test("farm declarations carry systems/interactions/logic, cpp not embedded", asy
   assert.ok(built.conversionWarnings.some((w) => w.includes("farmverse.cpp")));
 });
 
-test("parkour manifest without id falls back to the directory hint", async () => {
-  const built = await convert("games/parkour-adventure");
+gameTest("parkour manifest without id falls back to the directory hint", async () => {
+  const built = await convert("parkour-adventure");
   assert.equal(built.manifest.gameId, "parkour-adventure");
   assert.ok(built.conversionWarnings.some((w) => w.includes("no id")));
 });
 
-test("tampered asset byte, manifest byte and truncation are all rejected", async () => {
-  const built = await convert("games/egg-heist");
+gameTest("tampered asset byte, manifest byte and truncation are all rejected", async () => {
+  const built = await convert("egg-heist");
   const flip = (at: number) => {
     const copy = new Uint8Array(built.bytes);
     copy[at] ^= 0xff;
@@ -113,8 +118,8 @@ test("tampered asset byte, manifest byte and truncation are all rejected", async
   assert.equal(notNative.report.errors[0].code, "magic");
 });
 
-test("protected character/engine assets and bad lobby size are rejected", async () => {
-  const built = await convert("games/egg-heist");
+gameTest("protected character/engine assets and bad lobby size are rejected", async () => {
+  const built = await convert("egg-heist");
   await assert.rejects(buildNativePackage({
     manifest: built.manifest,
     declarations: built.declarations,
