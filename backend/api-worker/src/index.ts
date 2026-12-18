@@ -654,7 +654,7 @@ export const SCENE_OBJECT_TYPES = [
   // floating island, spike hazard, swinging hammer, crystal, cloud,
   // climbable ladder, spring pad, arch gate, balloon.
   "island", "spike", "hammer", "crystal", "cloud", "ladder", "spring",
-  "gate", "balloon",
+  "gate", "balloon", "composite",
 ] as const;
 export const SCENE_OBJECT_TEXTURES = [
   "none", "grass", "brick", "wood", "stone", "metal", "water", "lava", "checker",
@@ -1008,6 +1008,65 @@ function validateSceneObjects(objects: unknown): string | null {
       if (l.target !== undefined
         && (typeof l.target !== "string" || l.target.length > 128)) {
         return `${at}.logic.target must be a string of at most 128 characters`;
+      }
+    }
+  }
+  return null;
+}
+
+
+/** Validate declarative composite designs: scene.composites[id].parts
+ *  and object.parts/composite. The app renderer is generic (primitive
+ *  shapes only); any developer design is declared in the package. */
+export const COMPOSITE_SHAPES = ["box","sphere","cone","cylinder","segment"] as const;
+function validateParts(parts: unknown, at: string): string | null {
+  if (!Array.isArray(parts) || parts.length < 1 || parts.length > 256)
+    return `${at} must be an array of 1-256 parts`;
+  for (const [i, raw] of parts.entries()) {
+    if (!isRecord(raw)) return `${at}[${i}] must be an object`;
+    if (typeof raw.shape !== "string"
+      || !(COMPOSITE_SHAPES as readonly string[]).includes(raw.shape))
+      return `${at}[${i}].shape must be one of: ${COMPOSITE_SHAPES.join(", ")}`;
+    for (const k of ["x","y","z","sx","sy","sz","x2","y2","z2","r","pitch","shade"] as const)
+      if (raw[k] !== undefined && (!isNum(raw[k]) || !bounded(raw[k], 100)))
+        return `${at}[${i}].${k} must be a finite number within ±100`;
+    if (raw.seg !== undefined && (!Number.isInteger(raw.seg) || raw.seg < 0 || raw.seg > 32))
+      return `${at}[${i}].seg must be an integer 0-32`;
+    if (raw.color !== undefined && (typeof raw.color !== "string"
+      || !/^(#[0-9a-fA-F]{6}|\$(color|paint|accent|color2|goods[0-7]))$/.test(raw.color)))
+      return `${at}[${i}].color must be #rrggbb or $color/$paint/$accent/$color2/$goodsN`;
+    if (raw.texture !== undefined && (typeof raw.texture !== "string"
+      || !(SCENE_OBJECT_TEXTURES as readonly string[]).includes(raw.texture)))
+      return `${at}[${i}].texture must be one of: ${SCENE_OBJECT_TEXTURES.join(", ")}`;
+  }
+  return null;
+}
+function validateSceneComposites(scene: Record<string, unknown>): string | null {
+  const composites = scene.composites;
+  if (composites !== undefined) {
+    if (!isRecord(composites) || Object.keys(composites).length > 128)
+      return "scene.composites must be an object of at most 128 composites";
+    for (const [id, raw] of Object.entries(composites)) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id))
+        return `scene.composites key "${id}" must be 1-64 word characters`;
+      if (!isRecord(raw)) return `scene.composites.${id} must be an object {parts}`;
+      const err = validateParts(raw.parts, `scene.composites.${id}.parts`);
+      if (err) return err;
+    }
+  }
+  if (Array.isArray(scene.objects)) {
+    for (const [i, raw] of scene.objects.entries()) {
+      if (!isRecord(raw)) continue;
+      if (raw.composite !== undefined) {
+        if (typeof raw.composite !== "string"
+          || !/^[A-Za-z0-9_-]{1,64}$/.test(raw.composite))
+          return `scene.objects[${i}].composite must be a composite id`;
+        if (!isRecord(composites) || !(raw.composite in composites))
+          return `scene.objects[${i}].composite "${raw.composite}" is not declared in scene.composites`;
+      }
+      if (raw.parts !== undefined) {
+        const err = validateParts(raw.parts, `scene.objects[${i}].parts`);
+        if (err) return err;
       }
     }
   }
@@ -1837,17 +1896,19 @@ export const RUNTIME_COMPONENTS = [
   "vehicle", "animation", "audio", "vfx", "network", "save",
 ] as const;
 export const RUNTIME_INPUT_CONTROLS = [
-  "context", "jump", "sit", "lie", "run", "joystick", "camera",
+  "context", "jump", "sit", "lie", "run", "joystick", "camera", "hud-button",
 ] as const;
 export const RUNTIME_INPUT_TRIGGERS = [
   "pressed", "released", "held", "axis",
 ] as const;
-export const RUNTIME_HUD_KINDS = ["text", "bar", "chip", "counter"] as const;
+export const RUNTIME_HUD_KINDS = ["text", "bar", "chip", "counter", "button"] as const;
+/** Default engine buttons: protected, a game may only ADD extra buttons. */
+export const PROTECTED_HUD_BUTTON_IDS = ["jump","run","sit","lie","context","joystick","camera","chat","mic","speaker","settings","exit"] as const;
 export const MAX_RUNTIME_ENTITIES = 2000;
 const RUNTIME_TOP_KEYS = [
   "version", "enabled", "capabilities", "variables", "formulas",
   "player", "entities", "prefabs", "zones", "terrain", "inputActions",
-  "hud", "quests", "dialogues", "economy", "events", "multiplayer",
+  "hud", "quests", "dialogues", "economy", "events", "multiplayer", "character",
   "save",
 ] as const;
 const RUNTIME_PLAYER_KEYS = [
@@ -2476,6 +2537,27 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       }
     }
   }
+  if (rt.character !== undefined) {
+    // Optional developer tuning; absent fields keep platform
+    // defaults (walk 4.2, sprint 6, scale 1). Model/rig/animation
+    // and default buttons stay protected.
+    if (!isRecord(rt.character)) return "scene.runtime.character must be an object";
+    for (const key of Object.keys(rt.character)) {
+      if (!["walkSpeed", "sprintSpeed", "scale"].includes(key)) {
+        return `scene.runtime.character.${key} is not allowed `
+          + "(walkSpeed, sprintSpeed, scale only)";
+      }
+    }
+    const ranges: Record<string, [number, number]> = {
+      walkSpeed: [0.5, 12], sprintSpeed: [0.5, 20], scale: [0.5, 2.5],
+    };
+    for (const [field, [lo, hi]] of Object.entries(ranges)) {
+      const v = rt.character[field];
+      if (v !== undefined && !(isNum(v) && v >= lo && v <= hi)) {
+        return `scene.runtime.character.${field} must be a number ${lo}-${hi}`;
+      }
+    }
+  }
   if (rt.hud !== undefined) {
     if (!isRecord(rt.hud)) return "scene.runtime.hud must be an object";
     for (const key of Object.keys(rt.hud)) {
@@ -2498,12 +2580,19 @@ export function validateSceneRuntime(runtime: unknown): string | null {
         if (!isRecord(el)) return `${at} must be an object`;
         for (const key of Object.keys(el)) {
           if (!["id", "kind", "label", "value", "max", "visibleWhen",
-            "anchor", "icon", "color", "format"].includes(key)) {
+            "anchor", "icon", "color", "format", "action"].includes(key)) {
             return `${at}.${key} is not part of the HUD element schema `
               + "(id, kind, label, value, max, visibleWhen, anchor)";
           }
         }
         if (!rtId(el.id)) return `${at}.id must be an id of 1-64 characters`;
+        if ((PROTECTED_HUD_BUTTON_IDS as readonly string[]).includes(el.id)) {
+          return `${at}.id "${el.id}" is a protected default button; `
+            + "default buttons cannot be changed, only extra buttons added";
+        }
+        if (el.action !== undefined && !rtId(el.action)) {
+          return `${at}.action must be an input-action id of 1-64 characters`;
+        }
         if (seen.has(el.id)) return `${at}.id "${el.id}" is duplicated; HUD element ids must be unique`;
         seen.add(el.id);
         if (typeof el.kind !== "string"
@@ -3237,6 +3326,7 @@ export function validateScene(scene: unknown): string | null {
     ?? validateSceneBounds(o.bounds)
     ?? validateSceneSky(o.sky)
     ?? validateSceneObjects(o.objects)
+    ?? validateSceneComposites(o)
     ?? validateSceneTriggers(o.triggers)
     ?? validateSceneRules(o.rules, o.runtime !== undefined)
     ?? validateSceneSystems(o)
