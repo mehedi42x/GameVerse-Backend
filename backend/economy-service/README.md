@@ -50,8 +50,15 @@ and per-game **G Coin** (developer sets the exchange rate, G per 1 GV).
   a real provider (country availability, KYC/tax, fees must be verified).
 - **No live payouts.** Payout state machine and reservation are implemented;
   actual money movement needs a verified payout provider and identity checks.
-- Not deployed: D1 id is a placeholder; needs Cloudflare resources and
-  migration `0003_economy.sql` applied.
+- Standalone Worker deprecated (see banner): `wrangler.toml` carries the
+  real production D1 id because this code runs inside `gameverse-api`,
+  but the standalone `gameverse-economy` Worker must not be deployed
+  (one backend only).
+- Real-money routes (`gv-purchase-order`, `payment-webhook`,
+  `payouts/request`, forward payout transitions) are enforced by the
+  monetization gate in `backend/api-worker/src/monetization.ts`:
+  disabled by default, and opening the gate alone still enables
+  nothing because no provider is wired (`payments_not_configured`).
 - D1 adapter buffers writes into one atomic batch; cross-isolate wallet
   concurrency should move to a per-wallet Durable Object before real-money
   launch. In-isolate mutex + idempotency + balance checks are in place.

@@ -16,8 +16,12 @@ import { EconomyError, EconomyService, type Actor } from "./economy.ts";
 import { PaymentService } from "./payments.ts";
 import { D1EconomyStore } from "./d1-store.ts";
 import { hashToken } from "../../api-worker/src/auth.ts";
+import {
+  assertMonetizationEnabled, MonetizationDisabledError,
+  type MonetizationEnv,
+} from "../../api-worker/src/monetization.ts";
 
-export interface Env {
+export interface Env extends MonetizationEnv {
   DB: D1Database;
   ALLOWED_ORIGIN?: string;
   PAYMENT_WEBHOOK_SECRET?: string;
@@ -101,6 +105,10 @@ export async function handleEconomyRequest(req: Request, env: Env): Promise<Resp
       if (path === "/api/economy/health") return json({ ok: true, service: "gv-economy" });
 
       if (path === "/api/economy/payment-webhook" && req.method === "POST") {
+        // Real-money gate (monetization.ts): fail closed before any
+        // provider/webhook processing. Opening the gate alone still
+        // does not enable payments — no provider is wired (null below).
+        assertMonetizationEnabled(env);
         const raw = await req.text();
         const sig = req.headers.get("x-payment-signature") ?? "";
         return json({ ok: true, result: await payments.handleWebhook(raw, sig) });
@@ -123,6 +131,7 @@ export async function handleEconomyRequest(req: Request, env: Env): Promise<Resp
         return json({ ok: true, packages: await payments.listPackages() });
       }
       if (path === "/api/economy/gv-purchase-order" && req.method === "POST") {
+        assertMonetizationEnabled(env);
         return json({ ok: true, order: await payments.createOrder(actor, String(b.packageId), idem) }, 201);
       }
 
@@ -166,6 +175,9 @@ export async function handleEconomyRequest(req: Request, env: Env): Promise<Resp
         return json({ ok: true, payouts: await economy.listPayouts(actor, actor.userId) });
       }
       if (path === "/api/developer/payouts/request" && req.method === "POST") {
+        // Live payouts are real-money: same fail-closed gate. Earnings
+        // views and payout-account registration stay available.
+        assertMonetizationEnabled(env);
         return json({ ok: true, payout: await economy.requestPayout(
           actor, String(b.payoutAccountId), Number(b.amountMinor), idem) }, 201);
       }
@@ -221,12 +233,25 @@ export async function handleEconomyRequest(req: Request, env: Env): Promise<Resp
       }
       const payoutDecision = /^\/api\/admin\/economy\/payouts\/([^/]+)\/transition$/.exec(path);
       if (payoutDecision && req.method === "POST") {
+        // Forward payout movement needs the gate; rejecting/reversing
+        // (returning reserved funds) stays allowed so money is never
+        // trapped if the gate is closed mid-flow.
+        const next = String(b.status ?? "");
+        if (next !== "rejected" && next !== "reversed") {
+          assertMonetizationEnabled(env);
+        }
         return json({ ok: true, payout: await economy.transitionPayout(
           actor, payoutDecision[1], String(b.status), String(b.reason ?? "")) });
       }
 
       return fail(404, "Not found", "not_found");
     } catch (e) {
+      if (e instanceof MonetizationDisabledError) {
+        return json(
+          { ok: false, error: e.message, code: e.code, reason: e.reason },
+          e.status,
+        );
+      }
       if (e instanceof EconomyError) {
         const status = e.code === "forbidden" ? 403
           : e.code.endsWith("_not_found") || e.code === "item_unavailable" ? 404
