@@ -12,7 +12,7 @@ import {
   validateEmail, validatePassword, validateUsername, validateGameTitle,
   isCharacterType, PLATFORM, validateManifest, PROTECTED_PACKAGE_PATHS,
   proximityVolume, shouldSubscribeVoice,
-  validateCharacterDesign, validateCharacterAnimations,
+  validateRuntimeCharacter,
   validateActionButtons, PROTECTED_ACTION_BUTTON_IDS,
 } from "../../../packages/shared-types/src/index.ts";
 import { hashPassword, verifyPassword, newSessionToken, hashToken, newId } from "./auth.ts";
@@ -726,9 +726,11 @@ export const SCENE_WIN_CONDITIONS = ["finish", "collect_all", "reach_score"] as 
  * so the developer sees exactly what to remove. Keys are matched
  * case-insensitively ignoring `_`/`-` (jumpPower, jump_power, Jump-Power).
  * The one legitimate `speed` is an object's own animation speed
- * (scene.objects[].animation.speed), and the one legitimate character
- * declaration is a benign characterSystem block that only restates
- * "platform-controlled" (as the auto-built manifest does).
+ * (scene.objects[].animation.speed); the legitimate character
+ * declarations are a benign characterSystem block that only restates
+ * "platform-controlled" (as the auto-built manifest does) and the
+ * bounded scene.runtime.character tuning schema (see
+ * validateRuntimeCharacter in shared-types).
  */
 const PROTECTED_KEYS = new Set([
   "character", "characters", "playercharacter", "playermodel", "boy", "girl",
@@ -848,14 +850,20 @@ function findProtectedField(
       const runtimeSection = inRuntime ? segments[1] : undefined;
       const inRuntimePlayer = inRuntime && runtimeSection === "player";
       // scene.runtime.character is the one bounded character
-      // declaration: optional speed/scale tuning, design {tint, parts}
-      // and animations {name: {speed, bob, lean, spin, duration}}.
-      // Its subtree may use protected vocabulary (walkSpeed, animation
-      // names/fields) because validateSceneRuntime strictly rejects
-      // every key outside that schema (model/rig/movement/... can
-      // never ride along). Likewise actionButtons[i].animation names
-      // a declared animation; the button schema is strict too.
-      // Manifests (allowObjectAnimation=false) get no exemption.
+      // declaration: optional Roblox-style tuning (walk/sprint
+      // speed, scale, jumpHeight/jumpPower, gravity, health,
+      // healthRegenPerSec, autoJump/canSit/canProne, dynamic
+      // speedRule or its flat speedVariable alias), design
+      // {tint, parts} and animations {name: {speed, bob, lean,
+      // spin, duration}}. Its subtree may use protected vocabulary
+      // (walkSpeed, jumpPower, gravity, animation names/fields)
+      // because validateRuntimeCharacter strictly rejects every
+      // key outside that schema and bounds every number
+      // (model/rig/movement/controls/asset paths can never ride
+      // along). Likewise actionButtons[i].animation names a
+      // declared animation; the button schema is strict too.
+      // Manifests (allowObjectAnimation=false) get no exemption,
+      // and neither do scene top level or runtime.player.
       const inRuntimeCharacter = inRuntime
         && runtimeSection === "character";
       const isRuntimeCharacterDecl = inRuntime && segments.length === 1
@@ -1937,8 +1945,10 @@ export function validateSceneEggsteal(v: unknown): string | null {
  * scene.runtime — generic declarative game program (OS-like runtime).
  * The platform app knows no genre and no game rules: a game declares
  * capabilities, variables, formulas, player state (health/stamina/
- * inventory/currencies/tags only — Boy/Girl model/rig/movement/
- * animation/speed/jump/gravity stay platform-controlled), entities with
+ * inventory/currencies/tags only), the one bounded character
+ * declaration (runtime.character: speed/scale/jump/gravity/health/
+ * toggles/speedRule-or-flat-alias/design/animations — Boy/Girl model/rig and
+ * default buttons stay platform-controlled), entities with
  * components, prefabs, zones, terrain, input actions bound to engine
  * control events, HUD elements, quests, dialogues, economy, event
  * instruction lists, multiplayer and save declarations, and the engine
@@ -2605,33 +2615,22 @@ export function validateSceneRuntime(runtime: unknown): string | null {
     }
   }
   if (rt.character !== undefined) {
-    // Optional developer tuning + declarative design/animations;
-    // absent fields keep platform defaults (walk 4.2, sprint 6,
-    // scale 1, protected Boy/Girl look/animation). Model/rig/
-    // movement and default buttons stay protected: design is
-    // tint + bounded primitive parts, animations are bounded
-    // speed/bob/lean/spin/duration tuning only.
-    if (!isRecord(rt.character)) return "scene.runtime.character must be an object";
-    for (const key of Object.keys(rt.character)) {
-      if (!["walkSpeed", "sprintSpeed", "scale", "design",
-        "animations"].includes(key)) {
-        return `scene.runtime.character.${key} is not allowed `
-          + "(walkSpeed, sprintSpeed, scale, design, animations only)";
-      }
-    }
-    const ranges: Record<string, [number, number]> = {
-      walkSpeed: [0.5, 12], sprintSpeed: [0.5, 20], scale: [0.5, 2.5],
-    };
-    for (const [field, [lo, hi]] of Object.entries(ranges)) {
-      const v = rt.character[field];
-      if (v !== undefined && !(isNum(v) && v >= lo && v <= hi)) {
-        return `scene.runtime.character.${field} must be a number ${lo}-${hi}`;
-      }
-    }
-    const designErr = validateCharacterDesign(rt.character.design);
-    if (designErr) return designErr;
-    const animErr = validateCharacterAnimations(rt.character.animations);
-    if (animErr) return animErr;
+    // Optional Roblox-style developer tuning + declarative
+    // design/animations; absent fields keep platform defaults
+    // (walk 4.2, sprint 6, scale 1, protected Boy/Girl
+    // look/animation). Shared strict validator: walkSpeed,
+    // sprintSpeed, scale, jumpHeight, jumpPower/useJumpPower,
+    // gravity, maxHealth/health/healthRegenPerSec, autoJump,
+    // canSit, canProne, a bounded dynamic speedRule (or flat
+    // speedVariable/speedPerPoint/maxWalkSpeed alias), design
+    // (tint + bounded primitive
+    // parts) and animations (bounded speed/bob/lean/spin/duration)
+    // only — model/rig/movement/controls/asset paths are rejected.
+    // This is the single gate for Studio deploy, the public
+    // developer .gv upload and the admin .gv lane (all funnel
+    // through validateScene), so no lane can accept more.
+    const characterErr = validateRuntimeCharacter(rt.character);
+    if (characterErr) return characterErr;
   }
   if (rt.actionButtons !== undefined) {
     // Extra developer buttons only; protected default ids
