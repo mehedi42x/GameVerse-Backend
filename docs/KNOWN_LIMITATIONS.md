@@ -1,19 +1,20 @@
 # Known Limitations
 
-Honest status as of Phase 1. See TASKS.md for the full checklist.
+Updated 2026-12-18 (the old Phase-1 text here was stale: the platform
+is live and this repo is the extracted backend). Full checklist:
+`docs/PRODUCTION_READINESS.md`.
 
-- Only Phase 1 foundation exists: monorepo, shared validation, D1 schema,
-  auth/profile/game-draft API, website shell. Everything else (engine,
-  editor, publishing pipeline, Android app, multiplayer, voice, admin) is
-  **not implemented yet**; those folders contain README status notes only.
-- No Cloudflare resources exist yet, so nothing is deployed and there is no
-  live website/API URL. `wrangler.toml` contains a placeholder D1 id.
-- Email verification and password reset need an email provider; the
-  forgot-password page says so instead of pretending to work.
-- No APK exists. The build environment has no Java/Android SDK yet, and a
-  release build additionally needs the owner's signing credentials.
-- Boy/Girl 3D models, rigs and animations do not exist yet (Phase 2). No
-  placeholder assets are claimed as final.
-- 50 players/room is a target, not a tested claim (Phase 6 load tests).
-- Password hashing is PBKDF2-HMAC-SHA256 because Argon2id is not available in
-  Cloudflare Workers; format is versioned for future migration.
+- One backend only: `gameverse-api` (economy merged in). Companion
+  Workers (multiplayer, upload, queue-consumers, voice, admin) carry
+  `REPLACE_WITH_*` placeholder ids and are not deployed; filling them
+  is an owner decision, not a default. Staging bindings are likewise
+  intentionally incomplete (separate staging D1/R2 required).
+- Voice is WebRTC mesh/STUN only; no TURN/SFU is provisioned and the
+  voice-service SFU adapter is not wired (503, fail-closed).
+- Real-money purchases/payouts are disabled at two layers
+  (monetization gate + no provider wired). Owner approval + verified
+  provider required.
+- Email verification/captcha disabled until a provider is configured.
+- 50 players/room is a target, not a load-tested claim.
+- Password hashing is PBKDF2-HMAC-SHA256 because Argon2id is not
+  available in Cloudflare Workers; format is versioned for migration.
