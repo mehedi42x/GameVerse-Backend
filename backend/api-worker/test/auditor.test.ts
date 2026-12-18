@@ -1395,3 +1395,34 @@ test("detailed statuses: list + callback mapping to coarse status", () => {
   assert.equal(incomplete.ok && incomplete.value.statusDetail,
     "incomplete");
 });
+
+test("callback PASS path: verdict-only payload + scene-only NA skips", () => {
+  // Real auditor payload shape (no status historically -> HTTP 400).
+  const sceneOnly = normalizeAuditCallback({
+    job_id: "j-scene", verdict: "PASS", findings: [],
+    tools: [
+      { name: "custom", status: "completed", required: true },
+      { name: "cppcheck", status: "skipped", required: true,
+        reason: "no C/C++ sources" },
+      { name: "build", status: "skipped", required: false,
+        reason: "no CMakeLists.txt found" },
+      { name: "osv-scanner", status: "skipped", required: true,
+        reason: "no dependency manifests found (osv exit 128)" },
+    ],
+    report: { verdict: "PASS" },
+  });
+  assert.equal(sceneOnly.ok, true);
+  if (sceneOnly.ok) {
+    assert.equal(sceneOnly.value.status, "completed");
+    assert.equal(sceneOnly.value.verdict, "PASS");
+  }
+  // Required tool that failed to install still blocks PASS.
+  const installFail = normalizeAuditCallback({
+    jobId: "j2", status: "completed", verdict: "PASS", findings: [],
+    tools: [{ name: "cppcheck", status: "skipped", required: true,
+      reason: "cppcheck not installed (apt install failed)" }],
+  });
+  assert.equal(installFail.ok && installFail.value.verdict, "INCOMPLETE");
+  // No status and no verdict stays rejected.
+  assert.equal(normalizeAuditCallback({ jobId: "j3" }).ok, false);
+});

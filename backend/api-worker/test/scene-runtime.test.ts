@@ -308,7 +308,7 @@ test("runtime: schema bounds (version, ids, enums, caps, strings)", () => {
     /inputActions\[0\]\.trigger/, "trigger enum");
   bad((rt) => { rt.inputActions.push(clone(rt.inputActions[0])); },
     /duplicated/, "input dup");
-  bad((rt) => { rt.hud.elements[0].kind = "button"; },
+  bad((rt) => { rt.hud.elements[0].kind = "widget"; },
     /hud\.elements\[0\]\.kind/, "hud kind");
   bad((rt) => { rt.quests.push(clone(rt.quests[0])); },
     /duplicated/, "quest dup");

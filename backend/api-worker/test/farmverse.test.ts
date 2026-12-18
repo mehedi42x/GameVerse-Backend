@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import worker, { validateScene, SCENE_OBJECT_TYPES } from "../src/index.ts";
 import { hashToken } from "../src/auth.ts";
+import { gamePath, gameTest } from "../../../test-support/games-dir.ts";
 
 // FarmVerse part A: scene v4 + scene.farming contract. The backend
 // validates the farming block (plots/shop/market/crops) and the new
@@ -241,9 +242,9 @@ test("farming: protected/control keys still rejected inside farming", () => {
   }
 });
 
-test("generated games/farmverse/scene.json is a valid growGrid scene", () => {
+gameTest("farmverse/scene.json is a valid growGrid scene", () => {
   const scene = JSON.parse(readFileSync(
-    new URL("../../../games/farmverse/scene.json", import.meta.url), "utf8"));
+    gamePath("farmverse", "scene.json"), "utf8"));
   assert.equal(validateScene(scene), null);
   assert.equal(scene.version, 4);
   assert.equal(scene.systems.growGrid.enabled, true);
@@ -371,9 +372,9 @@ test("farming deploy + publish + scene fetch end to end", async () => {
   assert.equal(scene.data.manifest.characterSystem.protected, true);
 });
 
-test("scene.bounds invisible-wall validation", () => {
+gameTest("scene.bounds invisible-wall validation", () => {
   const base = JSON.parse(readFileSync(
-    new URL("../../../games/farmverse/scene.json", import.meta.url), "utf8"));
+    gamePath("farmverse", "scene.json"), "utf8"));
   assert.equal(validateScene(base), null);
   const noBounds = { ...base }; delete noBounds.bounds;
   assert.equal(validateScene(noBounds), null); // optional, backward compatible
@@ -394,9 +395,9 @@ test("scene.bounds invisible-wall validation", () => {
   assert.match(validateScene(badOwner2)!, /ownerName/);
 });
 
-test("farming locked plot price + crop shape/premium validation", () => {
+gameTest("farming locked plot price + crop shape/premium validation", () => {
   const base = JSON.parse(readFileSync(
-    new URL("../../../games/farmverse/scene.json", import.meta.url), "utf8"));
+    gamePath("farmverse", "scene.json"), "utf8"));
   assert.equal(validateScene(base), null);
   const badPrice = structuredClone(base);
   badPrice.systems.growGrid.cells[0].price = -1;
@@ -415,11 +416,11 @@ test("farming locked plot price + crop shape/premium validation", () => {
   assert.match(validateScene(badPremium)!, /itemKinds\[0\]\.premium/);
 });
 
-test("plant-id-fix: idField validates, locked-plot crop transplants", async () => {
+gameTest("plant-id-fix: idField validates, locked-plot crop transplants", async () => {
   const { migrateFarmStatePlots, extractFarmConfig, initialFarmState } =
     await import("../src/farm-authority.ts");
   const scene = JSON.parse(readFileSync(
-    new URL("../../../games/farmverse/scene.json", import.meta.url), "utf8"));
+    gamePath("farmverse", "scene.json"), "utf8"));
   assert.equal(scene.interactions.interactables[0].idField, "localId");
   assert.equal(validateScene(scene), null);
   const bad = structuredClone(scene);

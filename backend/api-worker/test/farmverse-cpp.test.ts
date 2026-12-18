@@ -1,9 +1,11 @@
-import { test, before } from "node:test";
+import { before } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { compileCpp, runC, MAX_C_SOURCE } from "../src/clogic.ts";
+import { GAMES_DIR, gamePath, gameTest } from "../../../test-support/games-dir.ts";
 
-// FarmVerse C++20 conversion (v2.5.0): games/farmverse/farmverse.cpp is the
+// FarmVerse C++20 conversion (v2.5.0): farmverse/farmverse.cpp (in the
+// games checkout resolved by test-support/games-dir.ts) is the
 // Studio C++ source for FarmVerse game logic. It compiles through the same
 // safe-subset -> sandboxed bytecode pipeline as every developer game
 // (compileCpp), and the app runs gv_on_start once + gv_on_update(dt) every
@@ -16,12 +18,15 @@ import { compileCpp, runC, MAX_C_SOURCE } from "../src/clogic.ts";
 // for a field, its values MUST match the scene for all 28 crops; drift
 // between farmverse.cpp and scene.json fails here, not on a player's phone.
 
-const CPP_URL = new URL("../../../games/farmverse/farmverse.cpp", import.meta.url);
-const SCENE_URL = new URL("../../../games/farmverse/scene.json", import.meta.url);
-const MANIFEST_URL = new URL("../../../games/farmverse/manifest.json", import.meta.url);
-
-const scene = JSON.parse(readFileSync(SCENE_URL, "utf8"));
-const manifest = JSON.parse(readFileSync(MANIFEST_URL, "utf8"));
+// Guarded: with no games checkout every test below skips via gameTest(),
+// so module load must not throw here.
+const CPP_PATH = GAMES_DIR ? gamePath("farmverse", "farmverse.cpp") : "";
+const scene = GAMES_DIR
+  ? JSON.parse(readFileSync(gamePath("farmverse", "scene.json"), "utf8"))
+  : { systems: { growGrid: { itemKinds: [] } } };
+const manifest = GAMES_DIR
+  ? JSON.parse(readFileSync(gamePath("farmverse", "manifest.json"), "utf8"))
+  : {};
 const crops: any[] = scene.systems.growGrid.itemKinds.map((c: any) =>
   ({ ...c, seedPrice: c.inputPrice }));
 
@@ -32,15 +37,16 @@ let compiled: ReturnType<typeof compileCpp>;
 // instead of failing on a half-written checkout. Override the budget with
 // FARMVERSE_CPP_WAIT_MS (0 = fail immediately if absent).
 before(async () => {
+  if (!GAMES_DIR) return; // gameTest() skips everything below
   const waitMs = Number(process.env.FARMVERSE_CPP_WAIT_MS ?? 20000);
   const deadline = Date.now() + (Number.isFinite(waitMs) ? waitMs : 20000);
-  while (!existsSync(CPP_URL) && Date.now() < deadline) {
+  while (!existsSync(CPP_PATH) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 500));
   }
-  assert.ok(existsSync(CPP_URL),
-    "games/farmverse/farmverse.cpp is missing — the C++20 FarmVerse logic " +
+  assert.ok(existsSync(CPP_PATH),
+    "farmverse/farmverse.cpp is missing from the games checkout — the C++20 FarmVerse logic " +
     "source has not landed yet (waited for it; see FARMVERSE_CPP_WAIT_MS)");
-  source = readFileSync(CPP_URL, "utf8");
+  source = readFileSync(CPP_PATH, "utf8");
   compiled = compileCpp(source);
 });
 
@@ -129,7 +135,7 @@ function matchCropAccessor(expected: number[]):
   return null;
 }
 
-test("farmverse.cpp compiles via compileCpp with no errors or block flags", (t) => {
+gameTest("farmverse.cpp compiles via compileCpp with no errors or block flags", (t) => {
   assert.ok(source.trim().length > 0, "farmverse.cpp is empty");
   assert.ok(source.length <= MAX_C_SOURCE,
     `source is ${source.length} bytes, over the ${MAX_C_SOURCE} limit`);
@@ -162,13 +168,13 @@ test("farmverse.cpp compiles via compileCpp with no errors or block flags", (t) 
     t.diagnostic("non-blocking flags: " + JSON.stringify(compiled.flags));
 });
 
-test("compilation is deterministic (same source -> same bytecode)", () => {
+gameTest("compilation is deterministic (same source -> same bytecode)", () => {
   const again = compileCpp(source);
   assert.equal(again.ok, true);
   assert.deepEqual(again.program, compiled.program);
 });
 
-test("gv_on_start runs cleanly and never wins/loses the open-ended farm", (t) => {
+gameTest("gv_on_start runs cleanly and never wins/loses the open-ended farm", (t) => {
   for (let i = 0; i < 100; i++) {
     const { api, count } = makeApi();
     runC(compiled.program!, "gv_on_start", [], api);
@@ -180,7 +186,7 @@ test("gv_on_start runs cleanly and never wins/loses the open-ended farm", (t) =>
   assert.ok(steps <= 50000, `gv_on_start needs ${steps} steps in one frame (>25% of VM cap)`);
 });
 
-test("gv_on_update survives many frames within step/time budget", (t) => {
+gameTest("gv_on_update survives many frames within step/time budget", (t) => {
   // NOTE: runC resets globals on every call (the app VM keeps them for the
   // session), so this measures per-call cost and stateless behaviour, not
   // accumulated timers. That is the right unit for a frame budget anyway.
@@ -229,7 +235,7 @@ const CROP_FIELDS: { field: string; match: (n: string) => boolean }[] = [
       !/seed|sell|sale|growth|grow|yield|profit/.test(n) },
 ];
 
-test("crop helper values match scene.json for all 28 crops", (t) => {
+gameTest("crop helper values match scene.json for all 28 crops", (t) => {
   assert.equal(crops.length, 28, "scene.json must keep 28 crops");
   assert.equal(new Set(crops.map((c) => c.id)).size, 28, "crop ids must be unique");
   let covered = 0;
@@ -268,7 +274,7 @@ test("crop helper values match scene.json for all 28 crops", (t) => {
     "the C++ crop table should cover at least seed/sell/growth (see docs/FARMVERSE_CPP20.md)");
 });
 
-test("matched crop helpers tolerate out-of-range crop indices", () => {
+gameTest("matched crop helpers tolerate out-of-range crop indices", () => {
   // Whatever helpers exist, a bad index from future logic must return a
   // finite number inside the step budget, never throw (a throw in the app
   // VM disables the whole logic program with a toast).
@@ -285,7 +291,7 @@ test("matched crop helpers tolerate out-of-range crop indices", () => {
   }
 });
 
-test("derived/constant helpers, when exported, agree with scene.json", (t) => {
+gameTest("derived/constant helpers, when exported, agree with scene.json", (t) => {
   const zeroParam = (patterns: RegExp[]) => fnNames().filter((name) =>
     fnParams(name) === 0 && patterns.some((re) => re.test(norm(name))));
   const checkConst = (label: string, names: string[], ok: (v: number) => boolean,
@@ -369,7 +375,7 @@ test("derived/constant helpers, when exported, agree with scene.json", (t) => {
   }
 });
 
-test("scene/economy contract is preserved by the C++ conversion", () => {
+gameTest("scene/economy contract is preserved by the C++ conversion", () => {
   // The conversion adds logic; it must not quietly change the farm itself.
   assert.equal(scene.version, 4);
   assert.equal(scene.systems.growGrid.enabled, true);
@@ -390,7 +396,7 @@ test("scene/economy contract is preserved by the C++ conversion", () => {
     assert.equal(scene.clogic.language, "cpp",
       "embedded scene clogic must declare language \"cpp\"");
     assert.equal(String(scene.clogic.source).trim(), source.trim(),
-      "embedded scene clogic.source drifted from games/farmverse/farmverse.cpp");
+      "embedded scene clogic.source drifted from farmverse/farmverse.cpp");
     assert.equal(compileCpp(String(scene.clogic.source)).ok, true);
   }
 });
