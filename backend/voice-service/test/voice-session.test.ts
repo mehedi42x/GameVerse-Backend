@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
+import worker, {
   createFetchHandler, VoiceError, VoiceService,
   type RoomMember, type SfuAdapter,
 } from "../src/voice-session.ts";
@@ -115,4 +115,30 @@ test("worker handler: session + subscribe flow, secret never in responses", asyn
   assert.equal(missing.status, 400);
   const notFound = await call("/api/voice/unknown", {}, "tok-me");
   assert.equal(notFound.status, 404);
+});
+
+test("default entry: placeholder SFU_APP_ID is not configured (503)", async () => {
+  const req = () => new Request("http://voice.test/api/voice/session", {
+    method: "POST", body: "{}",
+  });
+  // wrangler.toml ships REPLACE_WITH_SFU_APP_ID; even with a secret and
+  // DB present that must read as unconfigured, never as a real SFU app.
+  const placeholder = await worker.fetch(req(), {
+    SFU_APP_ID: "REPLACE_WITH_SFU_APP_ID",
+    SFU_APP_SECRET: "x",
+    DB: {} as any,
+  });
+  assert.equal(placeholder.status, 503);
+  assert.match((await placeholder.json() as any).error, /not configured/);
+
+  const missing = await worker.fetch(req(), {});
+  assert.equal(missing.status, 503);
+  assert.match((await missing.json() as any).error, /not configured/);
+
+  // A real-looking id still fails closed: the adapter is not wired.
+  const unwired = await worker.fetch(req(), {
+    SFU_APP_ID: "real-app-id", SFU_APP_SECRET: "x", DB: {} as any,
+  });
+  assert.equal(unwired.status, 503);
+  assert.match((await unwired.json() as any).error, /not wired/);
 });

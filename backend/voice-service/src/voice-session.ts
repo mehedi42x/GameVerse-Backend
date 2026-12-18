@@ -379,7 +379,11 @@ export function createFetchHandler(service: VoiceService) {
 export default {
   async fetch(req: Request, env: VoiceEnv): Promise<Response> {
     void req;
-    if (!env.SFU_APP_SECRET || !env.SFU_APP_ID || !env.DB) {
+    // A placeholder id from wrangler.toml (REPLACE_WITH_...) is truthy
+    // but is not a real SFU app: treat it as not configured.
+    const appId = (env.SFU_APP_ID ?? "").trim();
+    if (!env.SFU_APP_SECRET || !appId || appId.startsWith("REPLACE_WITH_")
+        || !env.DB) {
       return json({ ok: false, error: "Voice service is not configured yet" }, 503);
     }
     return json({ ok: false, error: "Voice SFU adapter is not wired yet" }, 503);
