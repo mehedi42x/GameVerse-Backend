@@ -154,6 +154,11 @@ export {
 import {
   signEd25519PackageHash, normalizeEd25519PublicKeyHex,
 } from "./package-verify.ts";
+import {
+  parseAdminGvPackage, bumpPatchVersion, MAX_ADMIN_GV_BYTES,
+  validateBannerImage, gameBannerR2Key, MAX_BANNER_BYTES,
+} from "./admin-gv.ts";
+export { parseAdminGvPackage, bumpPatchVersion } from "./admin-gv.ts";
 export {
   verifyPackageClient, signaturePolicyDecision,
   isWellFormedPackageSignature, verifyEd25519PackageSignature,
@@ -3411,6 +3416,7 @@ export function validateDeployManifest(manifest: unknown, gameTitle: string): st
 interface GameRow {
   id: string; developer_id: string; title: string; status: string;
   current_version_id: string | null; max_players: number;
+  thumbnail_url?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -3429,9 +3435,15 @@ export async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 interface PackageVersionRow {
   id: string; game_id: string; version: string; status: string;
   scene_json: string | null; manifest_json?: string | null;
+  package_r2_key?: string | null;
   content_hash: string | null;
   package_size: number | null; engine_version: string | null;
   min_runtime_version: string | null; offline_supported: number | null;
@@ -3502,6 +3514,16 @@ export function buildPackageManifest(
   game: GameRow, v: PackageVersionRow,
   assetRefs: ResolvedAssetRef[] = [],
 ) {
+  // Declared manifest fields (admin direct .gv uploads carry the real
+  // entry scene + payload format; Studio deploys may omit them).
+  let declared: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = v.manifest_json ? JSON.parse(v.manifest_json) : null;
+    if (typeof parsed === "object" && parsed !== null) {
+      declared = parsed as Record<string, unknown>;
+    }
+  } catch { declared = {}; }
+  const payloadFormat = declared.payloadFormat === 2 ? 2 : 1;
   return {
     gameId: game.id,
     name: game.title,
@@ -3509,7 +3531,11 @@ export function buildPackageManifest(
     packageVersion: v.version,
     engineVersion: v.engine_version ?? ENGINE_VERSION,
     minimumRuntimeVersion: v.min_runtime_version ?? RUNTIME_VERSION,
-    entryScene: "scenes/main.scene",
+    // 1 = scene JSON payload, 2 = native .gv binary payload.
+    formatVersion: payloadFormat,
+    fileName: payloadFormat === 2 ? "package.gv" : "package.json",
+    entryScene: typeof declared.entryScene === "string" && declared.entryScene
+      ? declared.entryScene : "scenes/main.scene",
     assets: [] as string[],
     // Uploaded binary assets referenced by the published manifest/scene
     // (validated at deploy/publish). Runtime downloads each downloadUrl
@@ -4099,12 +4125,15 @@ export default {
     // audit/submit may carry a 10MiB archive as base64 (~13.4MB JSON);
     // every other route keeps the 3MB cap.
     const maxBodyBytes = path.endsWith("/audit/submit")
-      ? MAX_AUDIT_SUBMIT_BODY_BYTES : 3_000_000;
+      ? MAX_AUDIT_SUBMIT_BODY_BYTES
+      : path === "/api/admin/gv-upload"
+        ? MAX_ADMIN_GV_BYTES + MAX_BANNER_BYTES + 1024 * 1024 : 3_000_000;
     if (clen > maxBodyBytes) return reply(fail(413, "Request body too large"));
     const clientIp = req.headers.get("cf-connecting-ip") ?? "unknown";
     const sensitive = path.startsWith("/api/auth/") || path.includes("/clogic/")
       || path.endsWith("/versions") || path.includes("/chat")
-      || path === "/api/audit/callback" || path.endsWith("/audit/submit");
+      || path === "/api/audit/callback" || path.endsWith("/audit/submit")
+      || path === "/api/admin/gv-upload";
     if (sensitive && req.method === "POST"
         && rateLimited(`${clientIp}:${path}`, path.startsWith("/api/auth/") ? 30 : 60, 60_000))
       return reply(fail(429, "Too many requests. Slow down and try again."));
@@ -5097,6 +5126,35 @@ export default {
         }
       }
 
+      // GET /api/games/:gameId/banner — public banner image uploaded
+      // with an admin .gv upload (stored in R2, thumbnail_url points
+      // here with a ?v=<hash> cache-buster). Extra path segment, so it
+      // never clashes with the anchored game-detail route below.
+      const bannerMatch = /^\/api\/games\/([^/]+)\/banner$/.exec(path);
+      if (bannerMatch && req.method === "GET") {
+        if (!env.PACKAGES) return reply(fail(404, "Game banner not found"));
+        let obj: R2ObjectBody | null = null;
+        try {
+          obj = await env.PACKAGES.get(
+            gameBannerR2Key(decodeURIComponent(bannerMatch[1])));
+        } catch (e) { // malformed id encoding or R2 error: treat as absent
+          console.error("R2 banner get failed", e);
+        }
+        if (!obj) return reply(fail(404, "Game banner not found"));
+        const headers: Record<string, string> = {
+          "content-type": obj.httpMetadata?.contentType
+            ?? "application/octet-stream",
+          // thumbnail_url carries ?v=<banner hash>, so a changed
+          // banner gets a new URL; this response may cache hard.
+          "cache-control": "public, max-age=86400, immutable",
+        };
+        if (typeof obj.size === "number") {
+          headers["content-length"] = String(obj.size);
+        }
+        if (obj.httpEtag) headers.etag = obj.httpEtag;
+        return reply(new Response(obj.body, { status: 200, headers }));
+      }
+
       const sceneMatch = /^\/api\/games\/([^/]+)\/scene$/.exec(path);
       if (sceneMatch && req.method === "GET") {
         // The app plays only what a developer deployed AND published.
@@ -5128,10 +5186,12 @@ export default {
             || new TextEncoder().encode(pkg.version.scene_json).length;
           const range = parseRange(req.headers.get("range"), total);
           const baseHeaders: Record<string, string> = {
-            "content-type": "application/json",
+            "content-type": pkg.manifest.formatVersion === 2
+              ? "application/octet-stream" : "application/json",
             "accept-ranges": "bytes",
             "x-content-sha256": pkg.manifest.contentHash ?? "",
             "x-package-version": pkg.version.version,
+            "x-package-format": String(pkg.manifest.formatVersion),
           };
           if (range === "invalid") {
             return reply(new Response(null, { status: 416, headers: {
@@ -5146,6 +5206,23 @@ export default {
           };
           if (range) headers["content-range"] = `bytes ${start}-${end}/${total}`;
           const status = range ? 206 : 200;
+          // Native .gv payload (admin direct upload): the exact uploaded
+          // bytes live in R2 under package_r2_key and contentHash covers
+          // them. No scene-JSON fallback here — it would fail the hash.
+          if (pkg.manifest.formatVersion === 2 && pkg.version.package_r2_key) {
+            if (!env.PACKAGES) {
+              return reply(fail(502, "Package storage unavailable"));
+            }
+            try {
+              const obj = await env.PACKAGES.get(
+                pkg.version.package_r2_key,
+                range ? { range: { offset: start, length } } : undefined);
+              if (obj) return reply(new Response(obj.body, { status, headers }));
+            } catch (e) {
+              console.error("R2 .gv package get failed", e);
+            }
+            return reply(fail(502, "Package file missing from storage"));
+          }
           if (env.PACKAGES) {
             try {
               const obj = await env.PACKAGES.get(
@@ -7977,6 +8054,262 @@ export default {
           await auditLog(env, admin.id, `admin.game.${b.action}`,
             "game", game.id, `${game.title}: ${game.status} -> ${status}`);
           return reply(json({ ok: true, game: { id: game.id, status } }));
+        }
+
+        // ---- Admin direct .gv upload (live immediately) ---------------
+        // POST /api/admin/gv-upload  multipart/form-data:
+        //   package: .gv file (required), gameId?: update this game,
+        //   banner?: PNG/JPEG/WebP image (max 5MB) shown as the game
+        //   banner/thumbnail, title?/description?/category?/version?:
+        //   catalogue overrides.
+        // Admin-only (this whole block already required is_admin = 1 on
+        // the verified session). No source audit, no compile step, no
+        // publish review: the version is inserted already published.
+        // Container integrity + scene validation still run (admin-gv.ts).
+        if (path === "/api/admin/gv-upload" && req.method === "POST") {
+          let form: FormData;
+          try { form = await req.formData(); } catch {
+            return reply(fail(400,
+              "Send the .gv file as multipart/form-data field \"package\""));
+          }
+          const file = form.get("package") ?? form.get("file");
+          if (!(file instanceof File)) {
+            return reply(fail(400, "multipart field \"package\" (.gv file) is required"));
+          }
+          const field = (name: string): string | null => {
+            const v = form.get(name);
+            return (typeof v === "string" && v.trim() !== "") ? v.trim() : null;
+          };
+          // Optional banner image: validated by magic bytes before
+          // anything is written, so an invalid banner (or missing R2
+          // storage) publishes nothing. A 0-byte file part counts as
+          // "no banner chosen" (browsers send one for empty inputs).
+          const bannerField = form.get("banner");
+          let banner: { bytes: Uint8Array; contentType: string } | null = null;
+          if (bannerField !== null && bannerField !== "") {
+            if (!(bannerField instanceof File)) {
+              return reply(fail(400,
+                "multipart field \"banner\" must be an image file"));
+            }
+            if (bannerField.size > 0) {
+              const bannerBytes = new Uint8Array(
+                await bannerField.arrayBuffer());
+              const check = validateBannerImage(bannerBytes);
+              if (!check.ok) return reply(fail(check.status, check.error));
+              if (!env.PACKAGES) {
+                return reply(fail(503,
+                  "Banner storage is not configured (R2 PACKAGES binding missing); nothing was published"));
+              }
+              banner = { bytes: bannerBytes, contentType: check.contentType };
+            }
+          }
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const parsed = await parseAdminGvPackage(bytes, file.name);
+          if (!parsed.ok) return reply(fail(parsed.status, parsed.error));
+          const pkg = parsed.pkg;
+
+          // Entry scene must be a real, playable scene.
+          let sceneObj: Record<string, unknown>;
+          try {
+            const sceneJson: unknown = JSON.parse(pkg.sceneText);
+            if (typeof sceneJson !== "object" || sceneJson === null
+                || Array.isArray(sceneJson)) throw new Error("not an object");
+            sceneObj = sceneJson as Record<string, unknown>;
+          } catch {
+            return reply(fail(400, "Entry scene in the .gv file is not valid JSON"));
+          }
+          // Uncompiled C logic riding in the scene gets compiled+scanned
+          // here so the live game actually runs (the admin uploads one
+          // file and does nothing else); blocked code never goes live.
+          const clogic = sceneObj.clogic as
+            { source?: unknown; language?: unknown; program?: unknown } | undefined;
+          if (clogic?.source && !clogic.program) {
+            const language = clogic.language === "cpp" ? "cpp"
+              : clogic.language === "visual" ? "visual" : "c";
+            const src = language === "visual"
+              ? JSON.stringify(clogic.source) : String(clogic.source);
+            const compiled = language === "cpp" ? compileCpp(src)
+              : language === "visual"
+                ? compileVisual(clogic.source as never) : compileC(src);
+            if (!compiled.ok) {
+              return reply(json({ ok: false,
+                error: "Game logic in the .gv file failed the security scan; nothing was published",
+                errors: compiled.errors, flags: compiled.flags }, 400));
+            }
+            sceneObj = { ...sceneObj, clogic: { language,
+              source: language === "visual" ? src : clogic.source,
+              program: compiled.program,
+              sourceHash: await sha256Hex(src) } };
+          }
+          const sceneErr = validateScene(sceneObj);
+          if (sceneErr) return reply(fail(400, `Invalid scene in .gv file: ${sceneErr}`));
+          sceneObj = normalizeSceneSystems(sceneObj);
+          const sceneJson = JSON.stringify(sceneObj);
+          const sceneBytes = new TextEncoder().encode(sceneJson).length;
+          if (sceneBytes > MAX_SCENE_BYTES) {
+            return reply(fail(413, "Scene in the .gv file is over 2MB"));
+          }
+
+          // Resolve the game: explicit gameId, else the manifest gameId
+          // when that game already exists, else a brand-new game owned
+          // by the admin account.
+          const wantedGameId = field("gameId");
+          let game: GameRow | null = null;
+          if (wantedGameId) {
+            game = await env.DB.prepare("SELECT * FROM games WHERE id = ?")
+              .bind(wantedGameId).first<GameRow>();
+            if (!game) return reply(fail(404, "Game not found"));
+          } else if (pkg.manifestGameId) {
+            game = await env.DB.prepare("SELECT * FROM games WHERE id = ?")
+              .bind(pkg.manifestGameId).first<GameRow>();
+          }
+          const fileTitle = file.name.replace(/\.(gv|gvpkg)$/i, "")
+            .replace(/[-_]+/g, " ").trim();
+          const title = field("title")
+            ?? (game ? game.title : null) ?? pkg.title ?? fileTitle;
+          const titleErr = validateGameTitle(title);
+          if (titleErr) return reply(fail(400, titleErr));
+          let category = field("category") ?? pkg.category ?? "adventure";
+          const catRow = await env.DB.prepare(
+            "SELECT slug FROM game_categories WHERE slug = ?",
+          ).bind(category).first<{ slug: string }>().catch(() => null);
+          if (!catRow) category = "adventure";
+          const maxPlayers = pkg.maxPlayers ?? game?.max_players ?? 20;
+          const description = field("description")?.slice(0, 2000) ?? null;
+
+          const isNewGame = !game;
+          if (!game) {
+            // Row is inserted in the publish batch below, so a later
+            // failure (version, banner storage) leaves nothing behind.
+            game = { id: newId(), developer_id: admin.id, title,
+              status: "draft", current_version_id: null,
+              max_players: maxPlayers, thumbnail_url: null };
+          }
+          const previousBannerUrl = game.thumbnail_url ?? null;
+
+          // Version: form override, else manifest, else 1.0.0. An existing
+          // version number is never overwritten — patch is auto-bumped so
+          // the upload still goes live in one step.
+          let version = field("version") ?? pkg.version ?? "1.0.0";
+          if (!VERSION_RE.test(version)) {
+            return reply(fail(400, "version must look like 1.0.0"));
+          }
+          const { results: existingRows } = await env.DB.prepare(
+            "SELECT version FROM game_versions WHERE game_id = ?",
+          ).bind(game.id).all<{ version: string }>();
+          const existing = new Set((existingRows ?? []).map((r) => r.version));
+          const requestedVersion = version;
+          for (let i = 0; existing.has(version) && i < 1000; i++) {
+            version = bumpPatchVersion(version);
+          }
+          if (existing.has(version)) {
+            return reply(fail(409, "Could not find a free version number"));
+          }
+
+          // Payload: native v2 bytes are served as-is from R2 (assets
+          // inside stay intact); v1/bare-scene uploads serve the extracted
+          // scene JSON. Without R2 the scene payload is the live fallback.
+          const packageSha256 = await sha256BytesHex(bytes);
+          const gvR2Key =
+            `games/${game.id}/versions/${version}/package.gv`;
+          let storedOriginal = false;
+          if (env.PACKAGES) {
+            try {
+              await env.PACKAGES.put(gvR2Key, bytes, {
+                httpMetadata: { contentType: "application/octet-stream" },
+              });
+              storedOriginal = true;
+            } catch (e) {
+              console.error("Admin .gv R2 put failed", e);
+            }
+          }
+          const payloadFormat = (pkg.formatVersion === 2 && storedOriginal)
+            ? 2 : 1;
+          const contentHash = payloadFormat === 2
+            ? packageSha256 : await sha256Hex(sceneJson);
+          const packageSize = payloadFormat === 2 ? bytes.length : sceneBytes;
+          const manifest = {
+            title, version, category, maxPlayers,
+            entryScene: pkg.entryScene,
+            formatVersion: pkg.formatVersion,
+            payloadFormat,
+            adminDirectGv: true,
+            packageSha256,
+            offlineSupported: true,
+            characterSystem: { protected: true, characters: ["boy", "girl"],
+              movement: "platform-controlled",
+              animation: "platform-controlled" },
+          };
+          // Banner: stored in R2 before publishing; a storage failure
+          // fails the whole upload (nothing published) so the admin
+          // never thinks a banner saved when it did not.
+          let bannerUrl = previousBannerUrl;
+          if (banner) {
+            try {
+              await env.PACKAGES!.put(gameBannerR2Key(game.id), banner.bytes, {
+                httpMetadata: { contentType: banner.contentType },
+              });
+            } catch (e) {
+              console.error("Admin .gv banner R2 put failed", e);
+              return reply(fail(503,
+                "Banner could not be stored; nothing was published"));
+            }
+            const bannerHash = await sha256BytesHex(banner.bytes);
+            bannerUrl = `${url.origin}/api/games/`
+              + `${encodeURIComponent(game.id)}/banner`
+              + `?v=${bannerHash.slice(0, 12)}`;
+          }
+          const versionId = newId();
+          await env.DB.batch([
+            ...(isNewGame ? [env.DB.prepare(
+              `INSERT INTO games (id, developer_id, title, description, category, max_players)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            ).bind(game.id, admin.id, title, description ?? "", category,
+              maxPlayers)] : []),
+            env.DB.prepare(
+              "UPDATE game_versions SET status = 'superseded' WHERE game_id = ? AND status = 'published'",
+            ).bind(game.id),
+            env.DB.prepare(
+              `INSERT INTO game_versions
+                 (id, game_id, version, package_r2_key, manifest_json,
+                  scene_json, status, content_hash, package_size,
+                  engine_version, min_runtime_version, offline_supported,
+                  validation_report, published_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, 1, ?,
+                       datetime('now'))`,
+            ).bind(versionId, game.id, version,
+              storedOriginal ? gvR2Key : null,
+              JSON.stringify(manifest), sceneJson, contentHash, packageSize,
+              ENGINE_VERSION, RUNTIME_VERSION,
+              JSON.stringify({ ok: true, source: "admin-direct-gv",
+                formatVersion: pkg.formatVersion, packageSha256,
+                audit: "skipped-admin", warnings: pkg.warnings })),
+            env.DB.prepare(
+              `UPDATE games SET status = 'published', current_version_id = ?,
+                 title = ?, category = ?, max_players = ?,
+                 description = COALESCE(?, description),
+                 thumbnail_url = COALESCE(?, thumbnail_url),
+                 updated_at = datetime('now') WHERE id = ?`,
+            ).bind(versionId, title, category, maxPlayers, description,
+              banner ? bannerUrl : null, game.id),
+          ]);
+          if (payloadFormat === 1) {
+            await putPackageToR2(env, game.id, version, sceneJson);
+          }
+          await auditLog(env, admin.id, "admin.gv_upload", "game", game.id,
+            `${title} v${version} (${file.name}, format ${pkg.formatVersion}, audit skipped${banner ? ", banner updated" : ""})`);
+          return reply(json({ ok: true, published: true, live: true,
+            auditSkipped: true,
+            game: { id: game.id, title, status: "published",
+              isNew: isNewGame, updatedExisting: !isNewGame, bannerUrl },
+            version: { id: versionId, version, status: "published",
+              requestedVersion,
+              versionAdjusted: version !== requestedVersion,
+              formatVersion: pkg.formatVersion, payloadFormat,
+              entryScene: pkg.entryScene, contentHash, packageSize,
+              packageSha256, assetCount: pkg.assetCount,
+              storedOriginal },
+            warnings: pkg.warnings }, 201));
         }
 
         // ---- Publish gate queue (0022) --------------------------------
