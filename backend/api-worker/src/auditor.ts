@@ -617,9 +617,18 @@ export function normalizeAuditCallback(
   if (typeof jobId !== "string" || jobId.length < 1 || jobId.length > 128) {
     return { ok: false, reason: "jobId is required" };
   }
+  const nested = isRecord(body.report) ? body.report : {};
   const statusRaw = typeof body.status === "string"
     ? body.status.trim().toLowerCase() : "";
-  const status = CALLBACK_STATUS_ALIASES[statusRaw];
+  // Auditor callback_payload historically sent verdict+report with no
+  // status field, which 400'd every real callback. A verdict-bearing
+  // payload is a finished audit: derive completed. No status AND no
+  // verdict stays a 400.
+  const verdictHint = typeof (body.verdict ?? nested.verdict) === "string"
+    ? String(body.verdict ?? nested.verdict).trim().toUpperCase() : "";
+  const status = CALLBACK_STATUS_ALIASES[statusRaw]
+    ?? (["PASS", "FAIL", "INCOMPLETE"].includes(verdictHint)
+      ? "completed" : undefined);
   if (!status) {
     return { ok: false,
       reason: `status must be one of ${AUDIT_CALLBACK_STATUSES.join(", ")}` };
@@ -675,8 +684,16 @@ export function normalizeAuditCallback(
       ? String(t.status ?? "").trim().toLowerCase() : "";
     if (findings.items.some((f) => ["critical", "high"].includes(sev(f)))) {
       verdict = "FAIL";
-    } else if (tools.items.length === 0 || tools.items.some((t) =>
-      ["skipped", "failed", "failure", "error"].includes(toolStatus(t)))) {
+    } else if (tools.items.length === 0 || tools.items.some((t) => {
+      if (!["skipped", "failed", "failure", "error"].includes(toolStatus(t)))
+        return false;
+      // Optional / not-applicable tools (scene-only game: no C++ sources,
+      // no CMakeLists, no dependency manifests, no wasm) never block PASS.
+      // A required tool that failed to install/run still forces INCOMPLETE.
+      if (isRecord(t) && t.required === false) return false;
+      const reason = isRecord(t) ? String(t.reason ?? "").toLowerCase() : "";
+      return !/no c\/c\+\+ sources|no cmakelists|no dependency manifests|no \.wasm files/.test(reason);
+    })) {
       verdict = "INCOMPLETE";
     }
   }
