@@ -1030,7 +1030,7 @@ function validateParts(parts: unknown, at: string): string | null {
     for (const k of ["x","y","z","sx","sy","sz","x2","y2","z2","r","pitch","shade"] as const)
       if (raw[k] !== undefined && (!isNum(raw[k]) || !bounded(raw[k], 100)))
         return `${at}[${i}].${k} must be a finite number within ±100`;
-    if (raw.seg !== undefined && (!Number.isInteger(raw.seg) || raw.seg < 0 || raw.seg > 32))
+    if (raw.seg !== undefined && (!isNum(raw.seg) || !Number.isInteger(raw.seg) || raw.seg < 0 || raw.seg > 32))
       return `${at}[${i}].seg must be an integer 0-32`;
     if (raw.color !== undefined && (typeof raw.color !== "string"
       || !/^(#[0-9a-fA-F]{6}|\$(color|paint|accent|color2|goods[0-7]))$/.test(raw.color)))

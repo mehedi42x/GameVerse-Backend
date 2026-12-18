@@ -14,10 +14,15 @@
  * assertMonetizationEnabled() throws a 503-shaped error. In-game
  * GV Coin / G Coin economy (no real money) is NOT gated by this.
  *
- * Current production wiring: economy-service constructs
- * PaymentService with a null provider, so purchase orders/webhooks
- * already fail as not-configured; this gate makes that policy
- * explicit, testable, and impossible to bypass by setting one flag.
+ * Current production wiring: handleEconomyRequest enforces this
+ * gate on gv-purchase-order, payment-webhook, payouts/request and
+ * forward payout transitions (reject/reverse stay allowed so
+ * reserved funds are never trapped). Economy-service also constructs
+ * PaymentService with a null provider, so even with the gate open
+ * purchase orders/webhooks fail as not-configured until a verified
+ * provider is actually wired — opening the gate alone enables
+ * nothing. No MONETIZATION_* / PAYMENT_PROVIDER vars are set in
+ * wrangler.toml, so production is disabled_by_default.
  */
 export interface MonetizationEnv {
   MONETIZATION_ENABLED?: string;
