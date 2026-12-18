@@ -586,3 +586,12 @@ export async function parsePackage(
     totalFileBytes: fileMeta.reduce((n, f) => n + f.size, 0),
   };
 }
+
+
+/** True when a filename names a game package: `.gv` (legacy `.gvpkg` accepted). */
+export function isPackageFilename(filename: unknown): boolean {
+  if (typeof filename !== "string") return false;
+  const base = filename.trim().toLowerCase().split(/[\\/]/).pop() ?? "";
+  return (base.endsWith(".gv") && base.length > 3)
+    || (base.endsWith(".gvpkg") && base.length > 6);
+}
