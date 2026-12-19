@@ -1256,8 +1256,13 @@ function validateSceneRules(rules: unknown, hasRuntime = false): string | null {
  *     currencyName, startingCoins, safeZone, zones, sources, agents,
  *     variants, upgrades, reset?, collection? }
  *     safeZone  = {x,y,z,r|radius}; sources = carryable spawn points
- *     [{id,zone|zoneId,x,y,z}]; agents = patrolling chasers
- *     [{id,zone|zoneId,archetype?,x,y,z,patrol,pace,vision,catchR}];
+ *     [{id,zone|zoneId,x,y,z,guardian?}] (guardian = agents[] id that
+ *     guards this source; it only chases whoever carries from here);
+ *     agents = patrolling chasers [{id,zone|zoneId,archetype?,x,y,z,
+ *     patrol,pace,vision,catchR,design?,chaseBoost?}] (design =
+ *     {color,accent hex,scale 0.1-10,ears/tail/wings/horns/snout/
+ *     crest/glow ints 0-3}, strict keys; chaseBoost 1-3 = pace
+ *     multiplier while chasing its source's carrier);
  *     variants  = [{id,name,color,weight,speedPenalty,
  *                 hatchSec|durationSec,sellValue|outputValue,
  *                 petIncome|income}]; reset = {baseCost,growth}
@@ -1826,6 +1831,40 @@ function validateCollection(v: unknown, at: string): string | null {
   return null;
 }
 
+const AGENT_DESIGN_KEYS = ["color", "accent", "scale", "ears", "tail",
+  "wings", "horns", "snout", "crest", "glow"] as const;
+const AGENT_DESIGN_PARTS = ["ears", "tail", "wings", "horns", "snout",
+  "crest", "glow"] as const;
+/** agents[].design — optional realistic-enemy look declaration.
+ *  STRICT like collection: unknown keys rejected (fail-closed);
+ *  every field optional, each bounded when present. */
+function validateAgentDesign(v: unknown, at: string): string | null {
+  if (v === undefined) return null;
+  if (!isRecord(v)) return `${at} must be an object`;
+  for (const key of Object.keys(v)) {
+    if (!(AGENT_DESIGN_KEYS as readonly string[]).includes(key)) {
+      return `${at}.${key} is not part of the agent design schema `
+        + `(allowed: ${AGENT_DESIGN_KEYS.join(", ")})`;
+    }
+  }
+  for (const f of ["color", "accent"] as const) {
+    if (v[f] !== undefined
+      && (typeof v[f] !== "string" || !HEX_COLOR_RE.test(v[f]))) {
+      return `${at}.${f} must be a hex colour such as "#f97316"`;
+    }
+  }
+  if (v.scale !== undefined
+    && (!isNum(v.scale) || v.scale < 0.1 || v.scale > 10)) {
+    return `${at}.scale must be a finite number between 0.1 and 10`;
+  }
+  for (const part of AGENT_DESIGN_PARTS) {
+    if (v[part] !== undefined && !sysInt(v[part], 0, 3)) {
+      return `${at}.${part} must be an integer between 0 and 3`;
+    }
+  }
+  return null;
+}
+
 function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string | null {
   const head = validateSystemHead(g, p.root, CARRY_QUEST_KEYS);
   if (head) return head;
@@ -1875,16 +1914,32 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
        "agentCount"], at);
     if (extra) return extra;
   }
+  // Guardian references resolve against the declared agent ids;
+  // a dangling reference (incl. no agents at all) fails closed.
+  const agentIds = new Set<string>();
+  for (const raw of g.agents as unknown[]) {
+    if (isRecord(raw) && typeof raw.id === "string") agentIds.add(raw.id);
+  }
   for (const [i, raw] of (g.sources as unknown[]).entries()) {
     const at = `${p.sources}[${i}]`;
     if (!isRecord(raw) || !sysStr(raw.id, 64)
       || !sysStr(raw.zone ?? raw.zoneId, 64)) {
       return `${at} invalid`;
     }
+    if (raw.guardian !== undefined) {
+      if (!sysStr(raw.guardian, 64)) {
+        return `${at}.guardian must be an agent id string of 1-64 `
+          + "characters, no HTML";
+      }
+      if (!agentIds.has(raw.guardian)) {
+        return `${at}.guardian "${raw.guardian}" does not reference `
+          + `an existing ${p.agents} id`;
+      }
+    }
     const err = sysCoord(raw, at);
     if (err) return err;
     const extra = validateExtras(raw,
-      ["id", "zone", "zoneId", "x", "y", "z"], at);
+      ["id", "zone", "zoneId", "x", "y", "z", "guardian"], at);
     if (extra) return extra;
   }
   for (const [i, raw] of (g.agents as unknown[]).entries()) {
@@ -1900,6 +1955,13 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
     if (raw.archetype !== undefined && !sysStr(raw.archetype, 64)) {
       return `${at}.archetype must be a string of 1-64 characters, no HTML`;
     }
+    const designErr = validateAgentDesign(raw.design, `${at}.design`);
+    if (designErr) return designErr;
+    if (raw.chaseBoost !== undefined
+      && (!isNum(raw.chaseBoost) || raw.chaseBoost < 1
+        || raw.chaseBoost > 3)) {
+      return `${at}.chaseBoost must be a finite number between 1 and 3`;
+    }
     const err = sysCoord(raw, at);
     if (err) return err;
     if (!Array.isArray(raw.patrol) || raw.patrol.length < 1
@@ -1911,7 +1973,8 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
     }
     const extra = validateExtras(raw,
       ["id", "zone", "zoneId", "archetype", "x", "y", "z", "patrol",
-       "pace", "vision", "catchR", "catchRadius"], at);
+       "pace", "vision", "catchR", "catchRadius", "design",
+       "chaseBoost"], at);
     if (extra) return extra;
   }
   for (const [i, raw] of (g.variants as unknown[]).entries()) {
@@ -3151,7 +3214,8 @@ export function validateSceneRuntime(runtime: unknown): string | null {
     }
   }
   // Generic owner plots + training stations: a game declares plots
-  // bound to room-member slots (board label with {owner} placeholder,
+  // bound to room-member slots (board label with {owner} placeholder
+  // engraved as 3D letters on the declared board face,
   // centre/spawn) and stations that continuously add to a declared
   // variable while the player stands in radius, with dynamic moving
   // parts (belt stripes / spoked wheels). Bounded like every other
@@ -3184,9 +3248,11 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       if (!isRecord(plot)) return `${at} must be an object`;
       for (const key of Object.keys(plot)) {
         if (!["id", "slot", "board", "center", "radius", "spawn",
-          "label", "emptyLabel"].includes(key)) {
+          "label", "emptyLabel", "boardYawDeg", "boardWidth",
+          "boardHeight"].includes(key)) {
           return `${at}.${key} is not part of the owner plot schema `
-            + "(id, slot, board, center, radius, spawn, label, emptyLabel)";
+            + "(id, slot, board, center, radius, spawn, label, "
+            + "emptyLabel, boardYawDeg, boardWidth, boardHeight)";
         }
       }
       if (!rtId(plot.id)) return `${at}.id must be an id of 1-64 characters`;
@@ -3203,6 +3269,20 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       if (plot.radius !== undefined
         && (!isNum(plot.radius) || plot.radius <= 0 || plot.radius > 10000)) {
         return `${at}.radius must be a finite number between 0 and 10000`;
+      }
+      // Board engraving: board = centre of the board's front face;
+      // the owner name renders as 3D letters on that face, oriented
+      // by boardYawDeg and fitted to boardWidth x boardHeight.
+      if (plot.boardYawDeg !== undefined
+        && (!isNum(plot.boardYawDeg)
+          || !bounded(plot.boardYawDeg, 36000))) {
+        return `${at}.boardYawDeg must be a finite number within ±36000`;
+      }
+      for (const f of ["boardWidth", "boardHeight"] as const) {
+        if (plot[f] !== undefined
+          && (!isNum(plot[f]) || plot[f] < 0 || plot[f] > 100)) {
+          return `${at}.${f} must be a finite number between 0 and 100`;
+        }
       }
       for (const f of ["label", "emptyLabel"] as const) {
         if (plot[f] !== undefined && !rtStr(plot[f], 128)) {

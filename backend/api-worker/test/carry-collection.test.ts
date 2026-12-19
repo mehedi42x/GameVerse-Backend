@@ -152,3 +152,67 @@ test("invalid collection fields are rejected fail-closed", () => {
   assert.match(validateScene(scene(carryQuest({ collection: [1] })))!,
     /collection must be an object/);
 });
+
+// sources[].guardian + agents[].design/chaseBoost (owner 2026-12-19:
+// guardian only attacks the thief of its own source; realistic enemy
+// designs). Bounded + fail-closed; legacy without them still passes.
+const agent = (extra: Record<string, unknown> = {}) => ({
+  id: "guard-0", zone: "z0", archetype: "wolf", x: 0, y: 1, z: 10,
+  patrol: [[0, 10], [5, 15]], pace: 3.4, vision: 18, catchR: 1.3,
+  ...extra });
+const design = { color: "#334155", accent: "#f97316", scale: 1.8,
+  ears: 2, tail: 3, wings: 0, horns: 1, snout: 2, crest: 0, glow: 1 };
+const guarded = (srcExtra: Record<string, unknown> = {},
+    agentExtra: Record<string, unknown> = {}) => carryQuest({
+  sources: [{ id: "nest-0", zone: "z0", x: 0, y: 1, z: 10,
+    guardian: "guard-0", ...srcExtra }],
+  agents: [agent(agentExtra)] });
+
+test("guardian + design + chaseBoost accepted and preserved", () => {
+  const cq = guarded({}, { design, chaseBoost: 1.6 });
+  assert.equal(validateScene(scene(cq)), null);
+  assert.equal(validateSceneSystems(scene(cq) as any), null);
+  const normalized = normalizeSceneSystems(scene(cq)) as any;
+  assert.equal(
+    normalized.systems.carryQuest.sources[0].guardian, "guard-0");
+  assert.deepEqual(
+    normalized.systems.carryQuest.agents[0].design, design);
+  assert.equal(normalized.systems.carryQuest.agents[0].chaseBoost, 1.6);
+  // Partial design and boundary values pass.
+  assert.equal(validateScene(scene(guarded({}, {
+    design: { scale: 0.1, glow: 3 }, chaseBoost: 3 }))), null);
+  assert.equal(validateScene(scene(guarded({}, {
+    design: { scale: 10, ears: 0 }, chaseBoost: 1 }))), null);
+});
+
+test("dangling / malformed guardian rejected", () => {
+  assert.match(validateScene(scene(guarded({ guardian: "nope" })))!,
+    /sources\[0\]\.guardian "nope" does not reference/);
+  // No agents at all: still dangling, fail-closed.
+  const noAgents = carryQuest({
+    sources: [{ id: "n", zone: "z0", x: 0, y: 1, z: 0,
+      guardian: "guard-0" }], agents: [] });
+  assert.match(validateScene(scene(noAgents))!, /\.guardian/);
+  for (const badGuardian of ["", "x".repeat(65), "<b>g</b>", 7, null]) {
+    assert.match(
+      validateScene(scene(guarded({ guardian: badGuardian })))!,
+      /\.guardian/, String(badGuardian));
+  }
+});
+
+test("out-of-range design / chaseBoost rejected, unknown keys too", () => {
+  const bad = (agentExtra: Record<string, unknown>, re: RegExp) =>
+    assert.match(validateScene(scene(guarded({}, agentExtra)))!, re);
+  bad({ chaseBoost: 0.99 }, /chaseBoost/);
+  bad({ chaseBoost: 3.01 }, /chaseBoost/);
+  bad({ chaseBoost: "fast" }, /chaseBoost/);
+  bad({ design: { ...design, scale: 0.09 } }, /design\.scale/);
+  bad({ design: { ...design, scale: 10.1 } }, /design\.scale/);
+  bad({ design: { ...design, ears: 4 } }, /design\.ears/);
+  bad({ design: { ...design, glow: -1 } }, /design\.glow/);
+  bad({ design: { ...design, tail: 1.5 } }, /design\.tail/);
+  bad({ design: { ...design, color: "red" } }, /design\.color/);
+  bad({ design: { ...design, accent: "#xyz" } }, /design\.accent/);
+  bad({ design: { ...design, spikes: 2 } }, /design\.spikes/);
+  bad({ design: "wolf" }, /design must be an object/);
+});

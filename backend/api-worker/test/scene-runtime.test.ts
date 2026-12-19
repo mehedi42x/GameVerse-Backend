@@ -418,9 +418,8 @@ test("runtime: character design/animations + actionButtons validate, preserve, b
     },
   };
   rt.actionButtons = [
-    { id: "dance", label: "Dance", icon: "star", action: "dance",
-      key: "KeyF", anchor: "bottom-right", animation: "dance" },
-    { id: "wave-btn", anchor: { x: 10, y: 20 } },
+    { id: "context-btn", label: "STEAL", action: "contextual",
+      key: "E", anchor: "bottom-right" },
   ];
   assert.equal(validateScene(withRuntime(rt)), null);
   assert.equal(validateSceneRuntime(rt), null);
@@ -480,10 +479,7 @@ test("runtime: character design/animations + actionButtons validate, preserve, b
       /protected default button/, `protected id ${id}`);
   }
   bad((r) => { r.actionButtons.push(clone(r.actionButtons[0])); },
-    /duplicated/, "button dup");
-  bad((r) => { r.actionButtons =
-    Array.from({ length: 65 }, (_, i) => ({ id: `b${i}` })); },
-    /at most 64 buttons/, "button cap");
+    /at most 1 buttons/, "one contextual button only");
   bad((r) => { r.actionButtons[0].controls = {}; },
     /engine-controlled|action button schema/, "button controls smuggle");
   bad((r) => { r.actionButtons[0].icon = "characters/boy.glb"; },
@@ -676,4 +672,35 @@ test("runtime ownerPlots/trainingStations: bounded generic declarations", () => 
     /spokes/, "spokes cap");
   bad((r) => { r.trainingStations[0].movingParts[1].id = "land0-belt-1"; },
     /duplicated/, "part id dup");
+});
+
+test("runtime ownerPlots board engraving fields bounded", () => {
+  // board = centre of board front face; name engraved as 3D letters
+  // oriented by boardYawDeg, fitted to boardWidth x boardHeight.
+  const plot = { id: "owner-plot-0", slot: 0,
+    board: { x: -5.7, y: 2.6, z: -19.6 }, boardYawDeg: 180,
+    boardWidth: 6, boardHeight: 1.2,
+    center: { x: -19.5, y: 0, z: -24 }, radius: 15.5,
+    spawn: { x: -19.5, y: 1, z: -24 },
+    label: "{owner}'s Base", emptyLabel: "Empty Base" };
+  const ok = { version: 1, variables: {}, ownerPlots: [plot] };
+  assert.equal(validateSceneRuntime(ok), null);
+  assert.equal(validateScene({ ...baseScene, runtime: ok }), null);
+  // Boundaries pass.
+  for (const patch of [{ boardYawDeg: -36000 }, { boardYawDeg: 36000 },
+      { boardWidth: 0 }, { boardWidth: 100 }, { boardHeight: 0 },
+      { boardHeight: 100 }]) {
+    assert.equal(validateSceneRuntime({ ...ok,
+      ownerPlots: [{ ...plot, ...patch }] }), null, JSON.stringify(patch));
+  }
+  const bad = (patch: Record<string, unknown>, re: RegExp) =>
+    assert.match(validateSceneRuntime({ ...ok,
+      ownerPlots: [{ ...plot, ...patch }] })!, re);
+  bad({ boardYawDeg: 36001 }, /boardYawDeg/);
+  bad({ boardYawDeg: "180" }, /boardYawDeg/);
+  bad({ boardWidth: -0.1 }, /boardWidth/);
+  bad({ boardWidth: 100.1 }, /boardWidth/);
+  bad({ boardHeight: -1 }, /boardHeight/);
+  bad({ boardHeight: 101 }, /boardHeight/);
+  bad({ boardDepth: 1 }, /ownerPlots\[0\]\.boardDepth/);
 });
