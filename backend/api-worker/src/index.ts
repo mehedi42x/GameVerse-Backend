@@ -1685,9 +1685,9 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
     return `${p.safeZone}.r must be 2-200`;
   }
   const lists: [string, unknown, number, number][] = [
-    [p.zones, g.zones, 1, 8], [p.sources, g.sources, 1, 64],
-    [p.agents, g.agents, 0, 32], [p.variants, g.variants, 1, 8],
-    [p.upgrades, g.upgrades, 0, 8],
+    [p.zones, g.zones, 1, 16], [p.sources, g.sources, 1, 96],
+    [p.agents, g.agents, 0, 48], [p.variants, g.variants, 1, 12],
+    [p.upgrades, g.upgrades, 0, 12],
   ];
   for (const [at, v, min, max] of lists) {
     if (!Array.isArray(v) || v.length < min || v.length > max) {
@@ -1704,7 +1704,7 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
     }
     const weights = raw.eggWeights ?? raw.variantWeights;
     if (weights !== undefined && (!Array.isArray(weights)
-      || weights.length > 8
+      || weights.length > 12
       || weights.some((w) => !isNum(w) || w < 0 || w > 10000))) {
       return `${at}.eggWeights invalid`;
     }
