@@ -4576,6 +4576,127 @@ async function voiceCleanup(env: Env): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// World replication (Roblox-like connect): on room join the server
+// replicates the published version's client scene to the joining
+// client over the room WebSocket — no package download to the device.
+// JSON text messages, sent after `welcome`, to the joining socket
+// only:
+//   {type:"world_replication_begin", gameId, version, totalChars,
+//    chunkCount, sha256}
+//   {type:"world_replication_chunk", index, data}   (in index order)
+//   {type:"world_replication_end", sha256}
+// or, fail-closed, {type:"world_replication_error", message}.
+// `data` slices are 32768 chars each (last may be shorter) of the
+// client scene JSON string; concatenating them in index order yields
+// exactly that string. sha256 is the hex SHA-256 of its UTF-8 bytes.
+// The replicated scene is always the client scene: server scripts and
+// every server-only declaration are stripped before chunking, so
+// server source can never ride this channel.
+// ---------------------------------------------------------------------------
+export const WORLD_REPLICATION_CHUNK_CHARS = 32768;
+
+export type WorldReplicationMessage =
+  | { type: "world_replication_begin"; gameId: string; version: string;
+      totalChars: number; chunkCount: number; sha256: string }
+  | { type: "world_replication_chunk"; index: number; data: string }
+  | { type: "world_replication_end"; sha256: string };
+
+/**
+ * Build the begin/chunk/end messages for one scene. `sceneJson` may be
+ * the stored scene: it is stripped to the client scene first
+ * (clientSceneJson), and totalChars/chunkCount/sha256 all describe
+ * that stripped client scene JSON string — the exact string the
+ * client reassembles from the chunks.
+ */
+export async function buildWorldReplicationMessages(
+  sceneJson: string, gameId: string, version: string,
+): Promise<WorldReplicationMessage[]> {
+  const clientScene = clientSceneJson(sceneJson);
+  const sha256 = await sha256Hex(clientScene);
+  const chunkCount = Math.ceil(
+    clientScene.length / WORLD_REPLICATION_CHUNK_CHARS);
+  const messages: WorldReplicationMessage[] = [{
+    type: "world_replication_begin", gameId, version,
+    totalChars: clientScene.length, chunkCount, sha256,
+  }];
+  for (let index = 0; index < chunkCount; index++) {
+    messages.push({
+      type: "world_replication_chunk", index,
+      data: clientScene.slice(
+        index * WORLD_REPLICATION_CHUNK_CHARS,
+        (index + 1) * WORLD_REPLICATION_CHUNK_CHARS),
+    });
+  }
+  messages.push({ type: "world_replication_end", sha256 });
+  return messages;
+}
+
+type WorldReplicationPayload =
+  | { ok: true; texts: string[] }
+  | { ok: false; message: string };
+
+/**
+ * Load the published version's client scene for a game and build its
+ * replication messages. Every publish lane (Studio deploy, admin .gv,
+ * developer .gv, native v2 included) stores the extracted, stripped
+ * entry scene in game_versions.scene_json, so D1 is the source. Only
+ * a legacy row with no scene_json falls back to extracting the entry
+ * scene from the R2 package (package_r2_key) with the same parser the
+ * upload lanes use. Never throws: any failure is an honest
+ * world_replication_error for the joining client, room unaffected.
+ */
+async function loadWorldReplication(
+  env: Env, gameId: string,
+): Promise<WorldReplicationPayload> {
+  const fail = (message: string): WorldReplicationPayload =>
+    ({ ok: false, message });
+  if (!gameId) return fail("World replication unavailable: room has no game");
+  try {
+    const row = await env.DB.prepare(
+      `SELECT v.version, v.scene_json, v.package_r2_key
+         FROM games g
+         JOIN game_versions v ON v.id = g.current_version_id
+        WHERE g.id = ? AND g.status = 'published'
+          AND v.status = 'published'`,
+    ).bind(gameId).first<{
+      version: string; scene_json: string | null;
+      package_r2_key: string | null;
+    }>();
+    if (!row) return fail("Game not found or not published");
+    let sceneJson = row.scene_json;
+    if (!sceneJson && row.package_r2_key) {
+      if (!env.PACKAGES) {
+        return fail("Published scene is in package storage, which is unavailable");
+      }
+      const obj = await env.PACKAGES.get(row.package_r2_key);
+      if (!obj) return fail("Published package file missing from storage");
+      const bytes = typeof obj.arrayBuffer === "function"
+        ? new Uint8Array(await obj.arrayBuffer())
+        : (obj.body as unknown as Uint8Array);
+      const parsed = await parseAdminGvPackage(bytes, "game.gv");
+      if (!parsed.ok) {
+        return fail("Published package scene could not be extracted");
+      }
+      sceneJson = parsed.pkg.sceneText;
+    }
+    if (!sceneJson) return fail("Published version has no scene to replicate");
+    let scene: unknown;
+    try { scene = JSON.parse(sceneJson); } catch {
+      return fail("Published scene is corrupted");
+    }
+    if (typeof scene !== "object" || scene === null || Array.isArray(scene)) {
+      return fail("Published scene is corrupted");
+    }
+    const messages = await buildWorldReplicationMessages(
+      sceneJson, gameId, row.version);
+    return { ok: true, texts: messages.map((m) => JSON.stringify(m)) };
+  } catch (e) {
+    console.error("World replication load failed", e);
+    return fail("World replication failed on the server");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Multiplayer Networking 2.0 — RoomServer Durable Object.
 // One DO per room (game:lobby). WebSocket Hibernation API
 // (acceptWebSocket + serializeAttachment) so idle rooms hibernate;
@@ -4598,6 +4719,12 @@ export class RoomServer {
    * read + recompile); fetch/message await it before welcome/remote
    * dispatch so declared remotes exist when clients call them. */
   private serverScriptsReady: Promise<void> | null = null;
+  /** World replication payload, loaded once per room and reused for
+   * every joiner (pre-serialised begin/chunk/end texts). A failed
+   * load is not cached — the next join retries. */
+  private worldReplication: {
+    gameId: string; ready: Promise<WorldReplicationPayload>;
+  } | null = null;
   private lastFlushedRevision = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private state: DurableObjectState;
@@ -4664,6 +4791,25 @@ export class RoomServer {
       })();
     }
     return this.serverScriptsReady;
+  }
+  /**
+   * The room's world replication payload (see loadWorldReplication).
+   * Loaded once per room; concurrent joiners share the same load.
+   */
+  private ensureWorldReplication(
+    gameId: string,
+  ): Promise<WorldReplicationPayload> {
+    if (!this.worldReplication
+        || this.worldReplication.gameId !== gameId) {
+      const ready = loadWorldReplication(this.env, gameId);
+      this.worldReplication = { gameId, ready };
+      void ready.then((payload) => {
+        if (!payload.ok && this.worldReplication?.ready === ready) {
+          this.worldReplication = null;
+        }
+      });
+    }
+    return this.worldReplication.ready;
   }
   /** Flush pending replication diffs to every connected member. */
   private flushReplication() {
@@ -4742,6 +4888,18 @@ export class RoomServer {
     server.send(JSON.stringify({ type: "welcome", protocol: 1,
       slot: member.slot, capacity, members: core.memberList(),
       replication, declarations: auth.clientDeclarations() }));
+    // World replication: the published client scene, to this joining
+    // socket only, right after welcome. Fail-closed with an error
+    // message — the room, movement, chat and remotes keep working.
+    const world = await this.ensureWorldReplication(attachment.gameId);
+    try {
+      if (world.ok) {
+        for (const text of world.texts) server.send(text);
+      } else {
+        server.send(JSON.stringify({
+          type: "world_replication_error", message: world.message }));
+      }
+    } catch { /* closing */ }
     this.broadcastJson({ type: "join", member: core.memberList()
       .find((m) => m.userId === userId) }, userId);
     this.startLoop();
