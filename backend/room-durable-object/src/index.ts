@@ -26,6 +26,15 @@ import {
   encodeMessage, inputState,
   type InputIntent, type PlayerSnapshot, type ServerMessage,
 } from "../../../engine/networking/src/index.ts";
+import {
+  ServerAuthority, type RemoteResult,
+} from "../../api-worker/src/server-authority.ts";
+export { ServerAuthority } from "../../api-worker/src/server-authority.ts";
+import {
+  installServerScripts, type CompiledServerScript,
+} from "../../api-worker/src/server-scripts.ts";
+export { installServerScripts, extractServerScripts }
+  from "../../api-worker/src/server-scripts.ts";
 
 export interface VerifiedIdentity {
   userId: string;
@@ -42,6 +51,11 @@ export interface RoomConnection {
 export interface RoomOptions {
   roomId: string;
   gameId: string;
+  /** Package declarations; server-only parts never reach a client. */
+  declarations?: unknown;
+  /** Package-declared server scripts (extracted/compiled at upload,
+   * loaded server-side): installed into the authority at room start. */
+  serverScripts?: readonly CompiledServerScript[];
   /** Defaults to the platform cap; values above it are clamped down. */
   maxPlayers?: number;
   tickRate?: number;
@@ -91,6 +105,13 @@ export class Room {
   private spawnPoint: Vec3;
   private onEmpty?: (roomId: string) => void;
 
+  /**
+   * Authoritative instance tree + remotes + replication for this room.
+   * This room's strict wire protocol carries movement/chat; replication
+   * envelopes are flushed by the transport via authority.flushReplication
+   * with raw senders (the live RoomServer DO does this every tick).
+   */
+  readonly authority: ServerAuthority;
   private players = new Map<string, RoomPlayer>(); // userId -> player
   private connToUser = new Map<string, string>();
   private tickCount = 0;
@@ -110,6 +131,20 @@ export class Room {
     this.violationKickThreshold = options.violationKickThreshold ?? 5;
     this.spawnPoint = options.spawnPoint ?? { x: 0, y: 0, z: 0 };
     this.onEmpty = options.onEmpty;
+    this.authority = new ServerAuthority({
+      gameId: options.gameId,
+      roomId: options.roomId,
+      declarations: options.declarations,
+      sendToClient: (userId, envelope) => {
+        const p = this.players.get(userId);
+        if (p) { try { p.conn.send(JSON.stringify(envelope)); } catch { /* gone */ } }
+      },
+    });
+    if (options.serverScripts?.length) {
+      const result = installServerScripts(
+        this.authority, options.serverScripts);
+      for (const error of result.errors) console.error(error);
+    }
   }
 
   get playerCount(): number {
@@ -192,6 +227,7 @@ export class Room {
       existing.lastInputAtMs = null;
       this.connToUser.set(conn.id, identity.userId);
       try { oldConn.close(4409, "replaced by reconnect"); } catch { /* already gone */ }
+      this.authority.markSynced(identity.userId, this.authority.revision);
       this.sendWelcome(existing, nowMs);
       return { ok: true, player: this.snapshot(existing), replaced: true };
     }
@@ -227,6 +263,11 @@ export class Room {
     };
     this.players.set(identity.userId, player);
     this.connToUser.set(conn.id, identity.userId);
+    this.authority.upsertPlayerNode(identity.userId, {
+      username: identity.username, character: identity.characterType,
+      slot, position: { ...player.position },
+    });
+    this.authority.markSynced(identity.userId, this.authority.revision);
     this.closed = false;
     this.sendWelcome(player, nowMs);
     this.broadcast({ type: "player_joined", player: this.snapshot(player) }, identity.userId);
@@ -256,6 +297,8 @@ export class Room {
     if (!player) return;
     this.players.delete(userId);
     this.connToUser.delete(player.conn.id);
+    this.authority.removePlayerNode(userId);
+    this.authority.forgetClient(userId);
     if (closeSocket) {
       try { player.conn.close(code, reason); } catch { /* already gone */ }
     }
@@ -403,12 +446,34 @@ export class Room {
     });
   }
 
+  /** Validated RemoteEvent from a joined player (identity is server-side). */
+  handleRemoteEvent(
+    userId: string, name: unknown, args: unknown, nowMs: number,
+  ): Promise<RemoteResult> {
+    if (!this.players.has(userId)) {
+      return Promise.resolve({ ok: false, code: "not_in_room", error: "not in room" });
+    }
+    return this.authority.fireFromClient(userId, name, args, nowMs);
+  }
+
+  /** Validated RemoteFunction from a joined player. */
+  handleRemoteFunction(
+    userId: string, name: unknown, args: unknown, nowMs: number,
+  ): Promise<RemoteResult> {
+    if (!this.players.has(userId)) {
+      return Promise.resolve({ ok: false, code: "not_in_room", error: "not in room" });
+    }
+    return this.authority.invokeFromClient(userId, name, args, nowMs);
+  }
+
   /**
    * Advance the room: drop heartbeat-dead connections and broadcast a state
    * delta containing only players who changed since the last tick. Each
    * recipient gets its own ackSeq for client reconciliation.
    */
-  tick(nowMs: number): { removed: string[]; broadcastPlayers: number } {
+  tick(nowMs: number): {
+    removed: string[]; broadcastPlayers: number; replicationRevision: number;
+  } {
     this.tickCount += 1;
     const removed: string[] = [];
     for (const player of [...this.players.values()]) {
@@ -432,7 +497,10 @@ export class Room {
       }
       for (const p of changed) p.changed = false;
     }
-    return { removed, broadcastPlayers: changed.length };
+    return {
+      removed, broadcastPlayers: changed.length,
+      replicationRevision: this.authority.revision,
+    };
   }
 
   /**

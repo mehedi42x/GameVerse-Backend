@@ -19,6 +19,7 @@ import {
 } from "../../../packages/game-package/src/index.ts";
 import {
   isNativePackage, parseNativePackage,
+  type NativePackageManifest,
 } from "../../../packages/game-package/src/native.ts";
 
 export const MAX_ADMIN_GV_BYTES = 32 * 1024 * 1024;
@@ -43,6 +44,15 @@ export interface AdminGvPackage {
    * is only an override. Null when the package carries none. */
   embeddedBanner: { bytes: Uint8Array; contentType: string;
     path: string } | null;
+  /** Native v2 only: parsed container parts (SERVER-ONLY). The upload
+   * routes use these to rebuild a client package with server scripts
+   * stripped when the scene declares any; never serialise to clients. */
+  native?: {
+    manifest: NativePackageManifest;
+    declarations: Record<string, unknown>;
+    files: Map<string, Uint8Array>;
+    encrypted: boolean;
+  };
 }
 
 export type AdminGvResult =
@@ -160,6 +170,12 @@ export async function parseAdminGvPackage(
       assetCount: parsed.assets.length,
       warnings,
       embeddedBanner: embeddedBannerFrom(parsed.files, warnings),
+      native: {
+        manifest: m,
+        declarations: parsed.declarations ?? {},
+        files: parsed.files,
+        encrypted: parsed.encrypted,
+      },
     } };
   }
 

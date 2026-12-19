@@ -450,11 +450,19 @@ export function compileC(source: string): CompileResult {
     stats: { lines, functions: parser.functions.size, instructions } };
 }
 
-/** Sandboxed VM. api(name,args)->value|undefined. Step + call-depth limits. */
-export function runC(program: CProgram, entry: string, args: number[],
+/**
+ * Sandboxed VM. api(name,args)->value|undefined. Step + call-depth limits.
+ * `state` optionally carries globals across calls (server scripts keep
+ * room-lifetime globals; globalInit runs only on the first call).
+ */
+export function runC(program: CProgram, entry: string,
+  args: (number | string)[],
   api: (name: string, args: (number | string)[]) => number | void,
-  limits = { steps: 200000, depth: 32 }): number {
-  const globals = new Array(program.globals).fill(0);
+  limits = { steps: 200000, depth: 32 },
+  state?: { globals: number[]; initialized: boolean }): number {
+  const globals = state ? state.globals
+    : new Array(program.globals).fill(0);
+  if (globals.length < program.globals) globals.length = program.globals;
   const exec = (code: Instr[], locals: (number | string)[], depth: number): number => {
     const stack: (number | string)[] = []; let pc = 0, steps = 0;
     const num = (v: number | string) => typeof v === "number" ? v : 0;
@@ -502,7 +510,10 @@ export function runC(program: CProgram, entry: string, args: number[],
     }
     return 0;
   };
-  if (program.globalInit.length) exec([...program.globalInit, ["const", 0], ["ret"]], [], 0);
+  if (program.globalInit.length && !state?.initialized) {
+    exec([...program.globalInit, ["const", 0], ["ret"]], [], 0);
+  }
+  if (state) state.initialized = true;
   const fn = program.functions[entry];
   if (!fn) return 0;
   const loc = new Array(Math.max(fn.locals, args.length)).fill(0);

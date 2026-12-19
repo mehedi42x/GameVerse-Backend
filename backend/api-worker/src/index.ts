@@ -22,6 +22,11 @@ import { RoomCore, decodeMove, encodePing, MSG_PING, MSG_PONG,
 import { healthSummary, logEvent, validateCrashReport } from "./ops.ts";
 import { monetizationStatus, publicMonetizationStatus } from "./monetization.ts";
 export { RoomCore } from "./room.ts";
+import { ServerAuthority } from "./server-authority.ts";
+export {
+  ServerAuthority, DataStoreService, MemoryDataStoreAdapter,
+  D1DataStoreAdapter, partitionDeclarations, validateArgs,
+} from "./server-authority.ts";
 import { compileC, compileCpp, compileVisual, validateAsset, GV_HEADER } from "./clogic.ts";
 import { csrfBlocked, isAllowedOrigin, queryTokenAllowed, pruneRateBuckets } from "./security.ts";
 export { csrfBlocked, isAllowedOrigin, queryTokenAllowed } from "./security.ts";
@@ -162,6 +167,19 @@ import {
 } from "./admin-gv.ts";
 export { parseAdminGvPackage, bumpPatchVersion } from "./admin-gv.ts";
 import { buildDeveloperGvAuditZip } from "./developer-gv.ts";
+import {
+  extractServerScripts, installServerScripts, loadServerScripts,
+  loadVersionServerScripts, serverScriptInsertStatements,
+  stripServerDeclarations, validateServerScriptsShape,
+  type CompiledServerScript,
+} from "./server-scripts.ts";
+export {
+  extractServerScripts, installServerScripts, loadServerScripts,
+  stripServerDeclarations, validateServerScriptsShape,
+} from "./server-scripts.ts";
+import { buildNativePackage }
+  from "../../../packages/game-package/src/native.ts";
+import type { AdminGvPackage } from "./admin-gv.ts";
 export { buildStoredZip, buildDeveloperGvAuditZip, crc32 }
   from "./developer-gv.ts";
 export {
@@ -456,6 +474,100 @@ async function versionContentHash(v: PublishVersionRow): Promise<string> {
   return sha256Hex(v.scene_json ?? "null");
 }
 /**
+ * SHA-256 of the payload clients actually download (content_hash
+ * column). Equals versionContentHash except for native .gv versions
+ * with server scripts, where the served package is a rebuilt,
+ * stripped container and the audit binds the original upload.
+ */
+async function versionServedHash(v: PublishVersionRow): Promise<string> {
+  try {
+    const manifest: unknown = v.manifest_json
+      ? JSON.parse(v.manifest_json) : null;
+    if (typeof manifest === "object" && manifest !== null) {
+      const m = manifest as Record<string, unknown>;
+      if (m.payloadFormat === 2
+          && typeof m.servedPackageSha256 === "string"
+          && /^[0-9a-f]{64}$/i.test(m.servedPackageSha256)) {
+        return m.servedPackageSha256.toLowerCase();
+      }
+    }
+  } catch { /* fall through */ }
+  return versionContentHash(v);
+}
+
+/**
+ * Client-safe scene JSON text. Stored scenes are stripped at upload;
+ * this is defence in depth for legacy rows written before server
+ * script extraction existed — server declarations never serve.
+ */
+function clientSceneJson(sceneJson: string): string {
+  try {
+    const scene: unknown = JSON.parse(sceneJson);
+    if (typeof scene === "object" && scene !== null
+        && !Array.isArray(scene)) {
+      const stripped = stripServerDeclarations(
+        scene as Record<string, unknown>);
+      if (JSON.stringify(stripped) !== JSON.stringify(scene)) {
+        return JSON.stringify(stripped);
+      }
+    }
+  } catch { /* serve as stored; parse errors surface elsewhere */ }
+  return sceneJson;
+}
+
+/** SHA-256 per server script source, keyed by script name. */
+async function serverScriptHashes(
+  scripts: readonly CompiledServerScript[],
+): Promise<Map<string, string>> {
+  const hashes = new Map<string, string>();
+  for (const script of scripts) {
+    hashes.set(script.name, await sha256Hex(script.source));
+  }
+  return hashes;
+}
+
+/** Combined hash of all script sources (manifest-visible, no source). */
+async function serverScriptsCombinedHash(
+  hashes: ReadonlyMap<string, string>,
+): Promise<string> {
+  const lines = [...hashes.entries()].sort()
+    .map(([name, hash]) => `${name}:${hash}`).join("\n");
+  return sha256Hex(lines);
+}
+
+/**
+ * Rebuild a native v2 client package with server declarations
+ * stripped: entry scene replaced by the stripped client scene,
+ * declarations + legacy manifest stripped. The original uploaded
+ * bytes (containing server source) are never stored/served when a
+ * package declares server scripts. Throws when the container cannot
+ * be rebuilt (encrypted, missing entry) — callers fail closed.
+ */
+async function rebuildClientNativePackage(
+  pkg: AdminGvPackage, clientSceneJson: string,
+): Promise<Uint8Array> {
+  if (!pkg.native) throw new Error("not a native package");
+  if (pkg.native.encrypted) {
+    throw new Error("encrypted native package cannot be stripped");
+  }
+  const files = new Map(pkg.native.files);
+  const entryKey = [pkg.entryScene, "scene.json", "scenes/main.json",
+    "scenes/main.scene"].find((k) => files.has(k));
+  if (!entryKey) throw new Error("entry scene file missing");
+  files.set(entryKey, new TextEncoder().encode(clientSceneJson));
+  const manifest = {
+    ...pkg.native.manifest,
+    legacy: stripServerDeclarations(pkg.native.manifest.legacy ?? {}),
+  };
+  const built = await buildNativePackage({
+    manifest,
+    declarations: stripServerDeclarations(pkg.native.declarations),
+    files,
+  });
+  return built.bytes;
+}
+
+/**
  * Latest completed PASS audit bound to this version + hash, else null.
  * Throws on missing 0022 columns/tables so callers can fail closed.
  */
@@ -479,7 +591,11 @@ async function validateVersionForPublish(
 ): Promise<{ ok: true; assetRefs: ResolvedAssetRef[]; contentHash: string }
   | { ok: false; status: number; reason: string }> {
   const contentHash = await versionContentHash(version);
-  if (version.content_hash && version.content_hash !== contentHash) {
+  // content_hash column covers the SERVED payload. For a native .gv
+  // with server scripts the served package is rebuilt stripped, so
+  // its hash differs from the audit-bound original package hash.
+  const servedHash = await versionServedHash(version);
+  if (version.content_hash && version.content_hash !== servedHash) {
     return { ok: false, status: 409,
       reason: "Stored version content does not match its content hash; deploy a new version" };
   }
@@ -522,6 +638,33 @@ async function validateVersionForPublish(
         reason: "C logic failed security scan; publish blocked" };
     }
   }
+  // Server scripts: the stored scene must already be stripped, and
+  // every stored script must still compile/scan clean. A version
+  // declaring scripts whose rows are missing (0024 not applied, or
+  // tampered away) fails closed — never publish a game whose server
+  // logic silently vanished or whose source rides the client scene.
+  if (storedScene && typeof storedScene === "object"
+      && !Array.isArray(storedScene)
+      && (storedScene as Record<string, unknown>).serverScripts !== undefined) {
+    return { ok: false, status: 409,
+      reason: "Stored scene still carries server scripts; upload a new version" };
+  }
+  const declaredScripts = manifestRec?.serverScriptCount;
+  if (typeof declaredScripts === "number" && declaredScripts > 0) {
+    let stored: CompiledServerScript[];
+    try {
+      stored = await loadVersionServerScripts(env.DB, version.id);
+    } catch (e) {
+      return { ok: false, status: 503,
+        reason: isMissingTable(e)
+          ? "Server scripts are not available yet (migration 0024 pending); publish blocked"
+          : "Stored server scripts failed validation; publish blocked" };
+    }
+    if (stored.length !== declaredScripts) {
+      return { ok: false, status: 409,
+        reason: "Stored server scripts do not match the version manifest; upload a new version" };
+    }
+  }
   const check = await checkAssetRefs(env, gameId, storedManifest, storedScene);
   if (!check.ok) return { ok: false, status: check.status, reason: check.reason };
   return { ok: true, assetRefs: check.resolved, contentHash };
@@ -548,7 +691,8 @@ async function publishVersionNow(
     ...extra,
   ]);
   if (version.scene_json) {
-    await putPackageToR2(env, gameId, version.version, version.scene_json);
+    await putPackageToR2(env, gameId, version.version,
+      clientSceneJson(version.scene_json));
   }
 }
 
@@ -846,6 +990,12 @@ function findProtectedField(
           || ((segments[0] === "farming" || segments[0] === "eggsteal")
             && segments.length === 1));
       if (isSystemDeclMap) continue; // validated as declarative data below
+      // scene.serverScripts is server code, validated strictly by
+      // server-scripts.ts (shape + sandboxed compile) and stripped
+      // before storage; its remote arg field names may use protected
+      // vocabulary as plain data names. Manifests get no exemption.
+      if (allowObjectAnimation && segments.length === 0
+          && norm === "serverscripts") continue;
       const inRuntime = allowObjectAnimation && segments[0] === "runtime";
       const runtimeSection = inRuntime ? segments[1] : undefined;
       const inRuntimePlayer = inRuntime && runtimeSection === "player";
@@ -3823,7 +3973,8 @@ export function validateScene(scene: unknown): string | null {
     ?? validateSceneTriggers(o.triggers)
     ?? validateSceneRules(o.rules, o.runtime !== undefined)
     ?? validateSceneSystems(o)
-    ?? validateSceneRuntime(o.runtime);
+    ?? validateSceneRuntime(o.runtime)
+    ?? validateServerScriptsShape(o.serverScripts);
 }
 
 export function validateDeployManifest(manifest: unknown, gameTitle: string): string | null {
@@ -4439,6 +4590,15 @@ interface RoomAttachment {
 }
 export class RoomServer {
   private core: RoomCore | null = null;
+  // Server-authoritative foundation: instance tree + remotes + replication
+  // for this room. Movement still replicates via the binary snapshot;
+  // everything else a game declares replicates as journal diffs.
+  private authority: ServerAuthority | null = null;
+  /** Package-declared server scripts load once per room (async D1
+   * read + recompile); fetch/message await it before welcome/remote
+   * dispatch so declared remotes exist when clients call them. */
+  private serverScriptsReady: Promise<void> | null = null;
+  private lastFlushedRevision = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private state: DurableObjectState;
   private env: Env;
@@ -4451,12 +4611,69 @@ export class RoomServer {
       if (!this.core) this.core = new RoomCore(a.capacity);
       const m = this.core.join(a.userId, a.username, a.character, a.x, a.y, a.z);
       if (m) m.slot = a.slot;
+      const auth = this.ensureAuthority(a.gameId, a.lobbyId);
+      auth.upsertPlayerNode(a.userId, {
+        username: a.username, character: a.character, slot: a.slot,
+        position: { x: a.x, y: a.y, z: a.z },
+      });
+      auth.markSynced(a.userId, auth.revision);
     }
     if (this.state.getWebSockets().length) this.startLoop();
   }
   private ensureCore(capacity: number): RoomCore {
     if (!this.core) this.core = new RoomCore(capacity);
     return this.core;
+  }
+  private ensureAuthority(gameId: string, lobbyId: string): ServerAuthority {
+    if (!this.authority) {
+      this.authority = new ServerAuthority({
+        gameId: gameId || "unknown",
+        roomId: lobbyId || "unknown",
+        sendToClient: (userId, envelope) => {
+          for (const ws of this.state.getWebSockets()) {
+            const a = ws.deserializeAttachment() as RoomAttachment | null;
+            if (a?.userId === userId) {
+              try { ws.send(JSON.stringify(envelope)); } catch { /* closing */ }
+            }
+          }
+        },
+      });
+    }
+    return this.authority;
+  }
+  /**
+   * Load the published version's server scripts from D1 and install
+   * them into the authority (remotes + gv_on_start). Fail-closed: a
+   * missing 0024 table or an invalid stored script installs nothing
+   * (declared remotes are refused as unknown) and is logged; the room
+   * itself keeps running for games without server logic.
+   */
+  private ensureServerScripts(gameId: string, lobbyId: string): Promise<void> {
+    if (!this.serverScriptsReady) {
+      const auth = this.ensureAuthority(gameId, lobbyId);
+      this.serverScriptsReady = (async () => {
+        try {
+          const scripts = await loadServerScripts(this.env.DB, gameId);
+          if (scripts.length) {
+            const result = installServerScripts(auth, scripts);
+            for (const error of result.errors) console.error(error);
+          }
+        } catch (e) {
+          console.error("Server script load failed; installing none", e);
+        }
+      })();
+    }
+    return this.serverScriptsReady;
+  }
+  /** Flush pending replication diffs to every connected member. */
+  private flushReplication() {
+    if (!this.authority || this.authority.revision === this.lastFlushedRevision) return;
+    const recipients = this.state.getWebSockets().flatMap((ws) => {
+      const a = ws.deserializeAttachment() as RoomAttachment | null;
+      return a ? [{ userId: a.userId, send: (t: string) => ws.send(t) }] : [];
+    });
+    this.authority.flushReplication(recipients);
+    this.lastFlushedRevision = this.authority.revision;
   }
   private startLoop() {
     if (this.timer) return;
@@ -4467,6 +4684,7 @@ export class RoomServer {
         this.timer = null; return;
       }
       this.core.advanceTick();
+      this.flushReplication();
       for (const ws of this.state.getWebSockets()) {
         const a = ws.deserializeAttachment() as RoomAttachment | null;
         if (!a) continue;
@@ -4513,8 +4731,17 @@ export class RoomServer {
       capacity, x: member.x, y: member.y, z: member.z };
     this.state.acceptWebSocket(server);
     server.serializeAttachment(attachment);
+    const auth = this.ensureAuthority(attachment.gameId, attachment.lobbyId);
+    await this.ensureServerScripts(attachment.gameId, attachment.lobbyId);
+    auth.upsertPlayerNode(userId, {
+      username, character, slot: member.slot,
+      position: { x: member.x, y: member.y, z: member.z },
+    });
+    const replication = auth.snapshotFor(userId);
+    auth.markSynced(userId, replication.revision);
     server.send(JSON.stringify({ type: "welcome", protocol: 1,
-      slot: member.slot, capacity, members: core.memberList() }));
+      slot: member.slot, capacity, members: core.memberList(),
+      replication, declarations: auth.clientDeclarations() }));
     this.broadcastJson({ type: "join", member: core.memberList()
       .find((m) => m.userId === userId) }, userId);
     this.startLoop();
@@ -4535,6 +4762,10 @@ export class RoomServer {
       const move = decodeMove(buf);
       if (!move) return; // malformed: drop, never crash the room
       const res = this.core.applyMove(a.userId, move);
+      if (res.ok && this.authority?.getNode(`player:${a.userId}`)) {
+        this.authority.setProperty(`player:${a.userId}`, "position",
+          { x: move.x, y: move.y, z: move.z }, { replicate: false });
+      }
       if (!res.ok && res.correction) {
         ws.send(JSON.stringify({ type: "correction", ...res.correction }));
       }
@@ -4547,10 +4778,35 @@ export class RoomServer {
       }
       return;
     }
-    if (message.length > 4096) return;
+    if (message.length > 16384) return; // chat is capped separately below
     let data: Record<string, unknown>;
     try { data = JSON.parse(message); } catch { return; }
-    if (data.type === "chat") {
+    if (data.type === "remote_event" || data.type === "remote_function") {
+      // Generic validated channels. Handlers come only from the
+      // package's declared server scripts (installed server-side);
+      // undeclared remotes are refused, never run. Identity is the
+      // verified attachment userId, never a client field.
+      const auth = this.ensureAuthority(a.gameId, a.lobbyId);
+      await this.ensureServerScripts(a.gameId, a.lobbyId);
+      const result = data.type === "remote_event"
+        ? await auth.fireFromClient(a.userId, data.name, data.args)
+        : await auth.invokeFromClient(a.userId, data.name, data.args);
+      if (data.type === "remote_function") {
+        const callId = typeof data.callId === "string" || typeof data.callId === "number"
+          ? data.callId : null;
+        try {
+          ws.send(JSON.stringify(result.ok
+            ? { type: "remote_result", callId, ok: true, value: result.value }
+            : { type: "remote_result", callId, ok: false, code: result.code }));
+        } catch { /* closing */ }
+      } else if (!result.ok) {
+        try {
+          ws.send(JSON.stringify({ type: "remote_error",
+            name: typeof data.name === "string" ? data.name : null, code: result.code }));
+        } catch { /* closing */ }
+      }
+      this.flushReplication();
+    } else if (data.type === "chat") {
       const v = this.core.validateChat(a.userId, data.text);
       if (v.ok) this.broadcastJson({ type: "chat", userId: a.userId,
         username: a.username, text: v.text, at: Date.now() });
@@ -4568,6 +4824,11 @@ export class RoomServer {
       (s.deserializeAttachment() as RoomAttachment | null)?.userId === a.userId);
     if (!still && this.core.leave(a.userId)) {
       this.broadcastJson({ type: "leave", userId: a.userId, slot: a.slot });
+      if (this.authority) {
+        this.authority.removePlayerNode(a.userId);
+        this.authority.forgetClient(a.userId);
+        this.flushReplication();
+      }
     }
   }
 }
@@ -5432,6 +5693,19 @@ export default {
         }
         const sceneErr = validateScene(b.scene);
         if (sceneErr) return reply(fail(400, sceneErr));
+        // Server scripts: extract + compile/scan (fail-closed), strip
+        // from the client scene, store server-side with the version.
+        let serverScripts: CompiledServerScript[] = [];
+        if (sceneObj) {
+          const extracted = extractServerScripts(sceneObj);
+          if (!extracted.ok) {
+            return reply(json({ ok: false, error: extracted.error,
+              errors: extracted.errors ?? [],
+              flags: extracted.flags ?? [] }, 400));
+          }
+          serverScripts = extracted.scripts;
+          sceneObj = extracted.clientScene;
+        }
         // Store the generic form: legacy scene.farming/eggsteal and
         // plot/shop/market/barn objects normalize to scene.systems
         // (growGrid/carryQuest) + cell/station/building, declarations
@@ -5451,10 +5725,26 @@ export default {
         if (!deployRefs.ok) {
           return reply(fail(deployRefs.status, deployRefs.reason));
         }
-        const manifest = (b.manifest as Record<string, unknown> | undefined) ?? {
-          title: game.title, version: b.version, maxPlayers: game.max_players,
-          characterSystem: { protected: true, characters: ["boy", "girl"],
-            movement: "platform-controlled", animation: "platform-controlled" },
+        const scriptHashes = await serverScriptHashes(serverScripts);
+        const { serverScriptCount: _spoofedCount,
+          serverScriptsHash: _spoofedHash,
+          ...declaredManifest } =
+          (b.manifest as Record<string, unknown> | undefined) ?? {};
+        const manifest: Record<string, unknown> = {
+          ...(b.manifest !== undefined && b.manifest !== null
+            ? declaredManifest : {
+            title: game.title, version: b.version,
+            maxPlayers: game.max_players,
+            characterSystem: { protected: true,
+              characters: ["boy", "girl"],
+              movement: "platform-controlled",
+              animation: "platform-controlled" },
+            }),
+          ...(serverScripts.length ? {
+            serverScriptCount: serverScripts.length,
+            serverScriptsHash:
+              await serverScriptsCombinedHash(scriptHashes),
+          } : {}),
         };
         const versionId = newId();
         // Package metadata for the hybrid local runtime. content_hash is
@@ -5467,18 +5757,32 @@ export default {
         const releaseNotes = typeof manifest.releaseNotes === "string"
           ? manifest.releaseNotes.slice(0, 2000) : null;
         try {
-          await env.DB.prepare(
-            `INSERT INTO game_versions
-               (id, game_id, version, manifest_json, scene_json, status,
-                content_hash, package_size, engine_version,
-                min_runtime_version, offline_supported, release_notes)
-             VALUES (?, ?, ?, ?, ?, 'in_review', ?, ?, ?, ?, ?, ?)`,
-          ).bind(versionId, game.id, b.version, JSON.stringify(manifest), sceneJson,
-            contentHash, sceneBytes, ENGINE_VERSION, RUNTIME_VERSION,
-            offlineSupported, releaseNotes).run();
+          await env.DB.batch([
+            env.DB.prepare(
+              `INSERT INTO game_versions
+                 (id, game_id, version, manifest_json, scene_json, status,
+                  content_hash, package_size, engine_version,
+                  min_runtime_version, offline_supported, release_notes)
+               VALUES (?, ?, ?, ?, ?, 'in_review', ?, ?, ?, ?, ?, ?)`,
+            ).bind(versionId, game.id, b.version, JSON.stringify(manifest), sceneJson,
+              contentHash, sceneBytes, ENGINE_VERSION, RUNTIME_VERSION,
+              offlineSupported, releaseNotes),
+            ...serverScriptInsertStatements(env.DB, versionId, game.id,
+              serverScripts, scriptHashes),
+          ]);
         } catch (e) {
+          // Best-effort rollback of a partially landed batch.
+          try {
+            await env.DB.prepare(
+              "DELETE FROM game_versions WHERE id = ?",
+            ).bind(versionId).run();
+          } catch { /* nothing landed */ }
           if (String(e).includes("UNIQUE")) {
             return reply(fail(409, `Version ${b.version} already exists for this game`));
+          }
+          if (serverScripts.length && isMissingTable(e)) {
+            return reply(fail(503,
+              "Server scripts are not available yet (migration 0024 pending); nothing was deployed"));
           }
           throw e;
         }
@@ -5488,6 +5792,7 @@ export default {
           contentHash, packageSize: sceneBytes,
           offlineSupported: offlineSupported === 1,
           assetRefs: deployRefs.resolved,
+          serverScriptCount: serverScripts.length,
         } }, 201));
       }
 
@@ -5721,7 +6026,7 @@ export default {
         return reply(json({ ok: true,
           game: { id: row.id, title: row.title, version: row.version },
           manifest: row.manifest_json ? JSON.parse(row.manifest_json) : null,
-          scene: JSON.parse(row.scene_json) }));
+          scene: JSON.parse(clientSceneJson(row.scene_json)) }));
       }
 
       // ---- Hybrid local runtime: packages, downloads, installs ----------
@@ -5735,8 +6040,17 @@ export default {
           // Served from R2 when present, else the D1 scene_json (which is
           // then lazily backfilled into R2). Supports Range for the app's
           // pause/resume download manager.
-          const total = pkg.manifest.packageSize
-            || new TextEncoder().encode(pkg.version.scene_json).length;
+          // Defence in depth: a legacy scene_json still carrying
+          // server declarations serves stripped (and bypasses any
+          // stale R2 copy); stored scenes are already stripped.
+          const clientPayload = pkg.manifest.formatVersion === 2
+            ? null : clientSceneJson(pkg.version.scene_json);
+          const payloadStripped = clientPayload !== null
+            && clientPayload !== pkg.version.scene_json;
+          const total = payloadStripped
+            ? new TextEncoder().encode(clientPayload).length
+            : pkg.manifest.packageSize
+              || new TextEncoder().encode(pkg.version.scene_json).length;
           const range = parseRange(req.headers.get("range"), total);
           const baseHeaders: Record<string, string> = {
             "content-type": pkg.manifest.formatVersion === 2
@@ -5776,7 +6090,7 @@ export default {
             }
             return reply(fail(502, "Package file missing from storage"));
           }
-          if (env.PACKAGES) {
+          if (env.PACKAGES && !payloadStripped) {
             try {
               const obj = await env.PACKAGES.get(
                 packageR2Key(pkg.game.id, pkg.version.version),
@@ -5789,7 +6103,8 @@ export default {
             await putPackageToR2(env, pkg.game.id, pkg.version.version,
               pkg.version.scene_json);
           }
-          const bytes = new TextEncoder().encode(pkg.version.scene_json);
+          const bytes = new TextEncoder().encode(
+            clientPayload ?? pkg.version.scene_json);
           return reply(new Response(bytes.slice(start, end + 1), { status, headers }));
         }
         if (packageMatch[2] === "versions") {
@@ -5976,7 +6291,8 @@ export default {
           ).bind(newId(), game.id, version.id, `Rolled back to ${version.version}`),
         ]);
         if (version.scene_json) {
-          await putPackageToR2(env, game.id, version.version, version.scene_json);
+          await putPackageToR2(env, game.id, version.version,
+            clientSceneJson(version.scene_json));
         }
         return reply(json({ ok: true,
           game: { id: game.id, status: "published", currentVersionId: version.id },
@@ -6916,7 +7232,17 @@ export default {
         if (sceneErr) {
           return reply(fail(400, `Invalid scene in .gv file: ${sceneErr}`));
         }
-        sceneObj = normalizeSceneSystems(sceneObj);
+        // Server scripts: extract + compile/scan (fail-closed), strip
+        // from the client scene. Source goes to the audit archive and
+        // the server-only table, never to a client payload.
+        const extractedScripts = extractServerScripts(sceneObj);
+        if (!extractedScripts.ok) {
+          return reply(json({ ok: false, error: extractedScripts.error,
+            errors: extractedScripts.errors ?? [],
+            flags: extractedScripts.flags ?? [] }, 400));
+        }
+        const serverScripts = extractedScripts.scripts;
+        sceneObj = normalizeSceneSystems(extractedScripts.clientScene);
         const sceneJson = JSON.stringify(sceneObj);
         const sceneBytes = new TextEncoder().encode(sceneJson).length;
         if (sceneBytes > MAX_SCENE_BYTES) {
@@ -7060,22 +7386,52 @@ export default {
           }
         };
 
-        // Original bytes to R2 (native v2 is later served as-is once
-        // published; v1/bare-scene serve the extracted scene payload).
-        try {
-          await packages.put(gvR2Key, bytes, {
-            httpMetadata: { contentType: "application/octet-stream" },
-          });
-          storedOriginal = true;
-        } catch (e) {
-          console.error("Developer .gv R2 put failed", e);
+        // Payload bytes to R2. Without server scripts the original
+        // native v2 bytes are served as-is once published. WITH
+        // server scripts the original contains server source, so it
+        // is never stored: a stripped native container is rebuilt
+        // and served instead (audit still binds the original hash).
+        // v1/bare-scene serve the extracted (stripped) scene payload.
+        let servedBytes = bytes;
+        if (serverScripts.length && pkg.formatVersion === 2) {
+          try {
+            servedBytes = await rebuildClientNativePackage(pkg, sceneJson);
+          } catch (e) {
+            console.error("Developer .gv client package rebuild failed", e);
+            return reply(fail(400,
+              "This .gv package declares server scripts but its client package could not be rebuilt without them; nothing was uploaded"));
+          }
+        }
+        const servedPackageSha256 = await sha256BytesHex(servedBytes);
+        if (!serverScripts.length || pkg.formatVersion === 2) {
+          try {
+            await packages.put(gvR2Key, servedBytes, {
+              httpMetadata: { contentType: "application/octet-stream" },
+            });
+            storedOriginal = true;
+          } catch (e) {
+            console.error("Developer .gv R2 put failed", e);
+          }
         }
         const payloadFormat = (pkg.formatVersion === 2 && storedOriginal)
           ? 2 : 1;
+        if (serverScripts.length && pkg.formatVersion === 2
+            && payloadFormat !== 2) {
+          // Stripped native payload could not be stored; serving the
+          // scene alone would lose package assets. Fail closed.
+          await rollback();
+          return reply(fail(503,
+            "Package storage failed; nothing was uploaded"));
+        }
+        // Audit binds the original uploaded package; clients verify
+        // the served payload. They differ only when scripts stripped.
         const contentHash = payloadFormat === 2
           ? packageSha256 : sceneSha256;
+        const servedContentHash = payloadFormat === 2
+          ? servedPackageSha256 : sceneSha256;
         const packageSize = payloadFormat === 2
-          ? bytes.length : sceneBytes;
+          ? servedBytes.length : sceneBytes;
+        const scriptHashes = await serverScriptHashes(serverScripts);
         const manifest = {
           title, version, category, maxPlayers,
           description: description ?? game.description ?? "",
@@ -7085,7 +7441,13 @@ export default {
           developerGvUpload: true,
           auditRequired: true,
           packageSha256,
+          servedPackageSha256,
           sceneSha256,
+          ...(serverScripts.length ? {
+            serverScriptCount: serverScripts.length,
+            serverScriptsHash:
+              await serverScriptsCombinedHash(scriptHashes),
+          } : {}),
           offlineSupported: true,
           characterSystem: { protected: true,
             characters: ["boy", "girl"],
@@ -7150,13 +7512,16 @@ export default {
                VALUES (?, ?, ?, ?, ?, ?, 'in_review', ?, ?, ?, ?, 1, ?)`,
             ).bind(versionId, game.id, version,
               storedOriginal ? gvR2Key : null,
-              JSON.stringify(manifest), sceneJson, contentHash,
+              JSON.stringify(manifest), sceneJson, servedContentHash,
               packageSize, ENGINE_VERSION, RUNTIME_VERSION,
               JSON.stringify({ ok: true,
                 source: "developer-gv-upload",
                 formatVersion: pkg.formatVersion, packageSha256,
+                serverScriptCount: serverScripts.length,
                 audit: "pending", auditRequired: true,
                 warnings: pkg.warnings })),
+            ...serverScriptInsertStatements(env.DB, versionId, game.id,
+              serverScripts, scriptHashes),
             ...(!isNewGame && banner ? [env.DB.prepare(
               `UPDATE games SET thumbnail_url = ?,
                  updated_at = datetime('now') WHERE id = ?`,
@@ -7171,6 +7536,10 @@ export default {
           if (/UNIQUE/i.test(String(e))) {
             return reply(fail(409,
               `Version ${version} already exists for this game; nothing was uploaded`));
+          }
+          if (serverScripts.length && isMissingTable(e)) {
+            return reply(fail(503,
+              "Server scripts are not available yet (migration 0024 pending); nothing was uploaded"));
           }
           return reply(fail(503,
             "Upload could not be stored; nothing was uploaded"));
@@ -7188,6 +7557,9 @@ export default {
             manifest, sceneJson, packageSha256,
             formatVersion: pkg.formatVersion,
             assetCount: pkg.assetCount, warnings: pkg.warnings,
+            serverScripts: serverScripts.map((script) => ({
+              name: script.name, language: script.language,
+              source: script.source })),
           });
           auditZipSha256 = await auditArchiveSha256(auditZip);
           auditZipKey = auditSourceR2Key(
@@ -7312,6 +7684,7 @@ export default {
             formatVersion: pkg.formatVersion, payloadFormat,
             entryScene: pkg.entryScene, contentHash, packageSize,
             packageSha256, assetCount: pkg.assetCount,
+            serverScriptCount: serverScripts.length,
             storedOriginal },
           message: config.enabled
             ? "Uploaded for review — not live yet. The source audit must PASS and an admin must approve before this version can be published."
@@ -7388,7 +7761,8 @@ export default {
           }
           boundHash = await versionContentHash(boundVersion);
           if (boundVersion.content_hash
-              && boundVersion.content_hash !== boundHash) {
+              && boundVersion.content_hash
+                !== await versionServedHash(boundVersion)) {
             return reply(fail(409,
               "Stored version content does not match its content hash; deploy a new version"));
           }
@@ -9221,7 +9595,17 @@ export default {
           }
           const sceneErr = validateScene(sceneObj);
           if (sceneErr) return reply(fail(400, `Invalid scene in .gv file: ${sceneErr}`));
-          sceneObj = normalizeSceneSystems(sceneObj);
+          // Server scripts: extract + compile/scan (fail-closed even
+          // on the admin lane), strip from the client scene, store
+          // server-side with the version. Source never serves.
+          const extractedScripts = extractServerScripts(sceneObj);
+          if (!extractedScripts.ok) {
+            return reply(json({ ok: false, error: extractedScripts.error,
+              errors: extractedScripts.errors ?? [],
+              flags: extractedScripts.flags ?? [] }, 400));
+          }
+          const serverScripts = extractedScripts.scripts;
+          sceneObj = normalizeSceneSystems(extractedScripts.clientScene);
           const sceneJson = JSON.stringify(sceneObj);
           const sceneBytes = new TextEncoder().encode(sceneJson).length;
           if (sceneBytes > MAX_SCENE_BYTES) {
@@ -9285,15 +9669,31 @@ export default {
           }
 
           // Payload: native v2 bytes are served as-is from R2 (assets
-          // inside stay intact); v1/bare-scene uploads serve the extracted
-          // scene JSON. Without R2 the scene payload is the live fallback.
+          // inside stay intact); v1/bare-scene uploads serve the
+          // extracted scene JSON. Without R2 the scene payload is the
+          // live fallback. WITH server scripts the original contains
+          // server source and is never stored/served: native v2 is
+          // rebuilt stripped, and storage failure fails closed
+          // instead of falling back to a payload missing assets.
           const packageSha256 = await sha256BytesHex(bytes);
           const gvR2Key =
             `games/${game.id}/versions/${version}/package.gv`;
-          let storedOriginal = false;
-          if (env.PACKAGES) {
+          let servedBytes = bytes;
+          if (serverScripts.length && pkg.formatVersion === 2) {
             try {
-              await env.PACKAGES.put(gvR2Key, bytes, {
+              servedBytes = await rebuildClientNativePackage(pkg, sceneJson);
+            } catch (e) {
+              console.error("Admin .gv client package rebuild failed", e);
+              return reply(fail(400,
+                "This .gv package declares server scripts but its client package could not be rebuilt without them; nothing was published"));
+            }
+          }
+          const servedPackageSha256 = await sha256BytesHex(servedBytes);
+          let storedOriginal = false;
+          if (env.PACKAGES
+              && (!serverScripts.length || pkg.formatVersion === 2)) {
+            try {
+              await env.PACKAGES.put(gvR2Key, servedBytes, {
                 httpMetadata: { contentType: "application/octet-stream" },
               });
               storedOriginal = true;
@@ -9303,9 +9703,16 @@ export default {
           }
           const payloadFormat = (pkg.formatVersion === 2 && storedOriginal)
             ? 2 : 1;
+          if (serverScripts.length && pkg.formatVersion === 2
+              && payloadFormat !== 2) {
+            return reply(fail(503,
+              "Package storage is not available for a native .gv with server scripts; nothing was published"));
+          }
           const contentHash = payloadFormat === 2
-            ? packageSha256 : await sha256Hex(sceneJson);
-          const packageSize = payloadFormat === 2 ? bytes.length : sceneBytes;
+            ? servedPackageSha256 : await sha256Hex(sceneJson);
+          const packageSize = payloadFormat === 2
+            ? servedBytes.length : sceneBytes;
+          const scriptHashes = await serverScriptHashes(serverScripts);
           const manifest = {
             title, version, category, maxPlayers,
             entryScene: pkg.entryScene,
@@ -9313,6 +9720,13 @@ export default {
             payloadFormat,
             adminDirectGv: true,
             packageSha256,
+            servedPackageSha256,
+            sceneSha256: await sha256Hex(sceneJson),
+            ...(serverScripts.length ? {
+              serverScriptCount: serverScripts.length,
+              serverScriptsHash:
+                await serverScriptsCombinedHash(scriptHashes),
+            } : {}),
             offlineSupported: true,
             characterSystem: { protected: true, characters: ["boy", "girl"],
               movement: "platform-controlled",
@@ -9338,6 +9752,7 @@ export default {
               + `?v=${bannerHash.slice(0, 12)}`;
           }
           const versionId = newId();
+          try {
           await env.DB.batch([
             ...(isNewGame ? [env.DB.prepare(
               `INSERT INTO games (id, developer_id, title, description, category, max_players)
@@ -9361,7 +9776,10 @@ export default {
               ENGINE_VERSION, RUNTIME_VERSION,
               JSON.stringify({ ok: true, source: "admin-direct-gv",
                 formatVersion: pkg.formatVersion, packageSha256,
+                serverScriptCount: serverScripts.length,
                 audit: "skipped-admin", warnings: pkg.warnings })),
+            ...serverScriptInsertStatements(env.DB, versionId, game.id,
+              serverScripts, scriptHashes),
             env.DB.prepare(
               `UPDATE games SET status = 'published', current_version_id = ?,
                  title = ?, category = ?, max_players = ?,
@@ -9371,6 +9789,13 @@ export default {
             ).bind(versionId, title, category, maxPlayers, description,
               banner ? bannerUrl : null, game.id),
           ]);
+          } catch (e) {
+            if (serverScripts.length && isMissingTable(e)) {
+              return reply(fail(503,
+                "Server scripts are not available yet (migration 0024 pending); nothing was published"));
+            }
+            throw e;
+          }
           if (payloadFormat === 1) {
             await putPackageToR2(env, game.id, version, sceneJson);
           }
@@ -9386,6 +9811,7 @@ export default {
               formatVersion: pkg.formatVersion, payloadFormat,
               entryScene: pkg.entryScene, contentHash, packageSize,
               packageSha256, assetCount: pkg.assetCount,
+              serverScriptCount: serverScripts.length,
               storedOriginal },
             warnings: pkg.warnings }, 201));
         }

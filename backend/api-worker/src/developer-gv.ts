@@ -130,6 +130,11 @@ export interface DeveloperGvAuditInput {
   formatVersion: number;
   assetCount: number;
   warnings: string[];
+  /** Package-declared server scripts extracted from the scene. The
+   * stored scene is stripped of them, so their source rides the audit
+   * archive explicitly — the auditor must see exactly the server code
+   * that will execute. */
+  serverScripts?: { name: string; language: string; source: string }[];
 }
 
 /**
@@ -170,6 +175,15 @@ export function buildDeveloperGvAuditZip(
       ? clogic.source : JSON.stringify(clogic.source, null, 2);
     entries.push({ name: logicName, data: encoder.encode(source + "\n") });
   }
+  const serverScriptNames: string[] = [];
+  for (const script of input.serverScripts ?? []) {
+    const ext = script.language === "cpp" ? "cpp"
+      : script.language === "visual" ? "json" : "c";
+    const entryName = `server-scripts/${script.name}.${ext}`;
+    serverScriptNames.push(entryName);
+    entries.push({ name: entryName,
+      data: encoder.encode(script.source + "\n") });
+  }
   const readme = [
     "GameVerse developer .gv upload — decoded audit source",
     "",
@@ -183,9 +197,16 @@ export function buildDeveloperGvAuditZip(
     `formatVersion: ${input.formatVersion}`,
     `assetCount: ${input.assetCount}`,
     `logicSource: ${logicName ?? "(none — scene carries no clogic.source)"}`,
+    `serverScripts: ${serverScriptNames.length
+      ? serverScriptNames.join(", ")
+      : "(none — scene declares no serverScripts)"}`,
     "contents: manifest.json (stored manifest), scene.json"
       + " (normalised entry scene)"
       + (logicName ? `, ${logicName} (game logic source)` : "")
+      + (serverScriptNames.length
+        ? `, ${serverScriptNames.join(", ")} (server script source, `
+          + "executed server-side only, stripped from the client package)"
+        : "")
       + ", AUDIT-README.txt",
     "",
     "Package parse warnings:",
