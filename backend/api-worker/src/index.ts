@@ -1254,13 +1254,20 @@ function validateSceneRules(rules: unknown, hasRuntime = false): string | null {
  *     labels    = game-declared display strings (e.g. {owner:"Mehedi"})
  *   scene.systems.carryQuest { enabled, legacySaveKey?, labels?,
  *     currencyName, startingCoins, safeZone, zones, sources, agents,
- *     variants, upgrades, reset? }
+ *     variants, upgrades, reset?, collection? }
  *     safeZone  = {x,y,z,r|radius}; sources = carryable spawn points
  *     [{id,zone|zoneId,x,y,z}]; agents = patrolling chasers
  *     [{id,zone|zoneId,archetype?,x,y,z,patrol,pace,vision,catchR}];
  *     variants  = [{id,name,color,weight,speedPenalty,
  *                 hatchSec|durationSec,sellValue|outputValue,
  *                 petIncome|income}]; reset = {baseCost,growth}
+ *     collection = optional collectible catalog {activeLimit,
+ *       pendingLimit, upgradeChance, displaySlots?, entries} — e.g.
+ *       6 active + 10 pending (bag) slots, 25% tier-upgrade roll, and
+ *       a 100+ entry catalog. Unlike the flexible nested declarations
+ *       above, collection is STRICT: unknown keys at collection /
+ *       displaySlot / entry / shape level are rejected (fail-closed),
+ *       so a typo'd catalog field can never silently deploy.
  *
  * Nested declarations are flexible (extra game-declared fields such as
  * shape/premium/archetype/sign/paint/accent/goods/role/visual survive)
@@ -1288,7 +1295,12 @@ export const CARRY_QUEST_KEYS = [
   "enabled", "legacySaveKey", "legacyStateKeys", "labels", "currencyName",
   "startingCoins",
   "safeZone", "zones", "sources", "agents", "variants", "upgrades", "reset",
+  "collection",
 ] as const;
+/** carryQuest.collection caps (catalog may hold 100+ entries). */
+export const MAX_COLLECTION_ENTRIES = 256;
+export const MAX_COLLECTION_DISPLAY_SLOTS = 64;
+export const MAX_COLLECTION_DISPLAY_POINTS = 32;
 /** Back-compat caps (legacy names kept for existing importers/tests). */
 export const MAX_FARMING_PLOTS = 1000;
 export const MAX_FARMING_CROPS = 50;
@@ -1656,6 +1668,7 @@ function validateGrowGrid(g: Record<string, unknown>, p: GrowPaths): string | nu
 interface CarryPaths {
   root: string; safeZone: string; zones: string; sources: string;
   agents: string; variants: string; upgrades: string; reset: string;
+  collection: string;
 }
 const CARRY_PATHS: CarryPaths = {
   root: "scene.systems.carryQuest",
@@ -1666,13 +1679,152 @@ const CARRY_PATHS: CarryPaths = {
   variants: "scene.systems.carryQuest.variants",
   upgrades: "scene.systems.carryQuest.upgrades",
   reset: "scene.systems.carryQuest.reset",
+  collection: "scene.systems.carryQuest.collection",
 };
 const LEGACY_CARRY_PATHS: CarryPaths = {
   root: "scene.eggsteal", safeZone: "scene.eggsteal.hub",
   zones: "scene.eggsteal.zones", sources: "scene.eggsteal.nests",
   agents: "scene.eggsteal.guards", variants: "scene.eggsteal.rarities",
   upgrades: "scene.eggsteal.upgrades", reset: "scene.eggsteal.rebirth",
+  collection: "scene.eggsteal.collection",
 };
+
+const COLLECTION_KEYS = ["activeLimit", "pendingLimit", "upgradeChance",
+  "displaySlots", "entries"] as const;
+const COLLECTION_ENTRY_KEYS = ["id", "name", "group", "tier", "income",
+  "sell", "color", "accent", "glow", "scale", "shape"] as const;
+const COLLECTION_SHAPE_KEYS = ["ears", "tail", "wings", "horns", "snout",
+  "crest"] as const;
+const strictKeys = (rec: Record<string, unknown>,
+    allowed: readonly string[], at: string): string | null => {
+  for (const key of Object.keys(rec)) {
+    if (!allowed.includes(key)) {
+      return `${at}.${key} is not part of the collection schema `
+        + `(allowed: ${allowed.join(", ")})`;
+    }
+  }
+  return null;
+};
+
+/**
+ * carryQuest.collection — optional collectible catalog declaration:
+ * {activeLimit 1-32, pendingLimit 1-64, upgradeChance 0-1,
+ *  displaySlots? [{slot, points:[[x,y,z],...]}] (<=64 slots,
+ *  <=32 points each), entries 1-256 [{id,name,group,tier 0-3,
+ *  income 0-1e6, sell int 0-1e9, color/accent hex, glow 0-3,
+ *  scale 0.5-3, shape {ears,tail,wings,horns,snout,crest} ints 0-3}]}.
+ * STRICT (unlike flexible declarative extras elsewhere): unknown keys
+ * anywhere inside collection are rejected, entry ids and display
+ * slots must be unique, strings are HTML/control-free. Absent
+ * collection (legacy packages) passes unchanged.
+ */
+function validateCollection(v: unknown, at: string): string | null {
+  if (v === undefined) return null;
+  if (!isRecord(v)) return `${at} must be an object`;
+  const keyErr = strictKeys(v, COLLECTION_KEYS, at);
+  if (keyErr) return keyErr;
+  if (!sysInt(v.activeLimit, 1, 32)) {
+    return `${at}.activeLimit must be an integer between 1 and 32`;
+  }
+  if (!sysInt(v.pendingLimit, 1, 64)) {
+    return `${at}.pendingLimit must be an integer between 1 and 64`;
+  }
+  if (!isNum(v.upgradeChance) || v.upgradeChance < 0 || v.upgradeChance > 1) {
+    return `${at}.upgradeChance must be a finite number between 0 and 1`;
+  }
+  if (v.displaySlots !== undefined) {
+    if (!Array.isArray(v.displaySlots)
+      || v.displaySlots.length > MAX_COLLECTION_DISPLAY_SLOTS) {
+      return `${at}.displaySlots must be an array of at most `
+        + `${MAX_COLLECTION_DISPLAY_SLOTS}`;
+    }
+    const slots = new Set<number>();
+    for (const [i, raw] of v.displaySlots.entries()) {
+      const slotAt = `${at}.displaySlots[${i}]`;
+      if (!isRecord(raw)) return `${slotAt} must be an object`;
+      const slotKeyErr = strictKeys(raw, ["slot", "points"], slotAt);
+      if (slotKeyErr) return slotKeyErr;
+      if (!sysInt(raw.slot, 0, MAX_COLLECTION_DISPLAY_SLOTS - 1)) {
+        return `${slotAt}.slot must be an integer between 0 and `
+          + `${MAX_COLLECTION_DISPLAY_SLOTS - 1}`;
+      }
+      const slot = raw.slot as number;
+      if (slots.has(slot)) {
+        return `${slotAt}.slot ${slot} is duplicated; `
+          + "display slots must be unique";
+      }
+      slots.add(slot);
+      if (!Array.isArray(raw.points) || raw.points.length < 1
+        || raw.points.length > MAX_COLLECTION_DISPLAY_POINTS) {
+        return `${slotAt}.points must be an array of `
+          + `1-${MAX_COLLECTION_DISPLAY_POINTS} [x, y, z] points`;
+      }
+      for (const [j, point] of raw.points.entries()) {
+        if (!Array.isArray(point) || point.length !== 3
+          || point.some((c) => !isNum(c) || !bounded(c, 1e6))) {
+          return `${slotAt}.points[${j}] must be [x, y, z] finite `
+            + "numbers within \u00b11000000";
+        }
+      }
+    }
+  }
+  if (!Array.isArray(v.entries) || v.entries.length < 1
+    || v.entries.length > MAX_COLLECTION_ENTRIES) {
+    return `${at}.entries must be an array of 1-${MAX_COLLECTION_ENTRIES}`;
+  }
+  const entryIds = new Set<string>();
+  for (const [i, raw] of v.entries.entries()) {
+    const entryAt = `${at}.entries[${i}]`;
+    if (!isRecord(raw)) return `${entryAt} must be an object`;
+    const entryKeyErr = strictKeys(raw, COLLECTION_ENTRY_KEYS, entryAt);
+    if (entryKeyErr) return entryKeyErr;
+    if (!sysStr(raw.id, 64)) {
+      return `${entryAt}.id must be a string of 1-64 characters, no HTML`;
+    }
+    if (entryIds.has(raw.id)) {
+      return `${entryAt}.id "${raw.id}" is duplicated; `
+        + "collection entry ids must be unique";
+    }
+    entryIds.add(raw.id);
+    if (!sysStr(raw.name, 64)) {
+      return `${entryAt}.name must be a string of 1-64 characters, no HTML`;
+    }
+    if (!sysStr(raw.group, 64)) {
+      return `${entryAt}.group must be a string of 1-64 characters, no HTML`;
+    }
+    if (!sysInt(raw.tier, 0, 3)) {
+      return `${entryAt}.tier must be an integer between 0 and 3`;
+    }
+    if (!isNum(raw.income) || raw.income < 0 || raw.income > 1000000) {
+      return `${entryAt}.income must be a finite number between 0 and 1000000`;
+    }
+    if (!sysInt(raw.sell, 0, 1000000000)) {
+      return `${entryAt}.sell must be an integer between 0 and 1000000000`;
+    }
+    if (typeof raw.color !== "string" || !HEX_COLOR_RE.test(raw.color)) {
+      return `${entryAt}.color must be a hex colour such as "#f97316"`;
+    }
+    if (typeof raw.accent !== "string" || !HEX_COLOR_RE.test(raw.accent)) {
+      return `${entryAt}.accent must be a hex colour such as "#f97316"`;
+    }
+    if (!sysInt(raw.glow, 0, 3)) {
+      return `${entryAt}.glow must be an integer between 0 and 3`;
+    }
+    if (!isNum(raw.scale) || raw.scale < 0.5 || raw.scale > 3) {
+      return `${entryAt}.scale must be a finite number between 0.5 and 3`;
+    }
+    if (!isRecord(raw.shape)) return `${entryAt}.shape must be an object`;
+    const shapeKeyErr = strictKeys(
+      raw.shape, COLLECTION_SHAPE_KEYS, `${entryAt}.shape`);
+    if (shapeKeyErr) return shapeKeyErr;
+    for (const part of COLLECTION_SHAPE_KEYS) {
+      if (!sysInt(raw.shape[part], 0, 3)) {
+        return `${entryAt}.shape.${part} must be an integer between 0 and 3`;
+      }
+    }
+  }
+  return null;
+}
 
 function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string | null {
   const head = validateSystemHead(g, p.root, CARRY_QUEST_KEYS);
@@ -1809,7 +1961,7 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
   const safeExtra = validateExtras(g.safeZone, ["x", "y", "z", "r", "radius"],
     p.safeZone);
   if (safeExtra) return safeExtra;
-  return null;
+  return validateCollection(g.collection, p.collection);
 }
 
 /** Legacy scene.farming -> generic growGrid (declarations preserved). */
