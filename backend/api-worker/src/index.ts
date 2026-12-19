@@ -5565,7 +5565,50 @@ export default {
         } catch (e) { // malformed id encoding or R2 error: treat as absent
           console.error("R2 banner get failed", e);
         }
-        if (!obj) return reply(fail(404, "Game banner not found"));
+        if (!obj) {
+          // Self-heal: thumbnail_url can outlive the banner object
+          // (e.g. an upload rollback removed it). The published
+          // package carries thumbnail.webp inside, so serve that
+          // and backfill the banner object for next time.
+          try {
+            const gameId = decodeURIComponent(bannerMatch[1]);
+            const row = await env.DB.prepare(
+              `SELECT v.package_r2_key FROM games g
+               JOIN game_versions v ON v.id = g.current_version_id
+               WHERE g.id = ? AND g.status = 'published'
+                 AND v.status = 'published'`,
+            ).bind(gameId).first<{ package_r2_key: string | null }>();
+            const pkgObj = row?.package_r2_key
+              ? await env.PACKAGES.get(row.package_r2_key) : null;
+            if (pkgObj) {
+              const pkgBytes = typeof pkgObj.arrayBuffer === "function"
+                ? new Uint8Array(await pkgObj.arrayBuffer())
+                : (pkgObj.body as unknown as Uint8Array);
+              const parsed = await parseAdminGvPackage(pkgBytes, "game.gv");
+              if (parsed.ok && parsed.pkg.embeddedBanner) {
+                const banner = parsed.pkg.embeddedBanner;
+                try {
+                  await env.PACKAGES.put(gameBannerR2Key(gameId),
+                    banner.bytes, { httpMetadata: {
+                      contentType: banner.contentType } });
+                } catch { /* serve anyway; backfill is best-effort */ }
+                return reply(new Response(banner.bytes as BodyInit, {
+                  status: 200,
+                  headers: {
+                    "content-type": banner.contentType,
+                    "cache-control": "public, max-age=86400, immutable",
+                    "cross-origin-resource-policy": "cross-origin",
+                    "access-control-allow-origin": "*",
+                    "content-length": String(banner.bytes.length),
+                  },
+                }));
+              }
+            }
+          } catch (e) {
+            console.error("Banner fallback from package failed", e);
+          }
+          return reply(fail(404, "Game banner not found"));
+        }
         const headers: Record<string, string> = {
           "content-type": obj.httpMetadata?.contentType
             ?? "application/octet-stream",

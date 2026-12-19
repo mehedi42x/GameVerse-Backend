@@ -65,6 +65,12 @@ function fakeDb() {
       if (sql.includes("FROM game_categories")) {
         return a[0] === "adventure" ? { slug: "adventure" } : null;
       }
+      if (sql.includes("package_r2_key")
+          && sql.includes("current_version_id")) {
+        const g = games.get(a[0]);
+        const v = g ? versions.get(g.current_version_id) : null;
+        return v ? { package_r2_key: v.package_r2_key } : null;
+      }
       if (sql.includes("SELECT * FROM games WHERE id")) {
         return games.get(a[0]) ?? null;
       }
@@ -426,3 +432,19 @@ test("only .gv file: embedded thumbnail.webp becomes the banner",
     assert.deepEqual(served.bytes, webpThumb);
     assert.equal(served.headers.get("content-type"), "image/webp");
   });
+
+test("missing banner object self-heals from embedded thumbnail", async () => {
+  const { r2, upload, admin, get } = await setup();
+  const res = await upload(admin, await v2Gv("2.0.0", true), "heal.gv");
+  assert.equal(res.status, 201, JSON.stringify(res.data));
+  const gameId = res.data.game.id;
+  r2.delete(`games/${gameId}/banner`);
+  const served = await get(`/api/games/${gameId}/banner`);
+  assert.equal(served.status, 200);
+  assert.deepEqual(served.bytes, webpThumb);
+  assert.equal(served.headers.get("content-type"), "image/webp");
+  assert.equal(served.headers.get("cross-origin-resource-policy"),
+    "cross-origin");
+  // Backfilled for the next request.
+  assert.equal(r2.get(`games/${gameId}/banner`)?.contentType, "image/webp");
+});
