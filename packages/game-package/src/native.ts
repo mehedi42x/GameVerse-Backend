@@ -1,11 +1,11 @@
 /**
- * GameVerse native game package format (`.gvpkg` formatVersion 2).
+ * GameVerse native game package format (`.gv` formatVersion 2).
  *
  * This is the binary successor to the v1 JSON+base64 container in
  * `index.ts` (which stays untouched: backend, Studio/portal and the
  * shipping Capacitor app keep speaking v1 until the migration in
  * `docs/NATIVE_PACKAGE_MIGRATION.md` reaches their step). The same
- * `.gvpkg` extension is used; readers sniff the magic below, v1 readers
+ * `.gv` extension is used; readers sniff the magic below, v1 readers
  * keep rejecting v2 by `formatVersion`, so nothing breaks silently.
  *
  * Layout (all integers little-endian, no timestamps anywhere, payloads
@@ -34,10 +34,11 @@
  *                     offset is relative to the assets section start
  *     4 assets        raw file bytes concatenated (scene JSON verbatim,
  *                     textures/models/audio with no base64 overhead)
- *     5 signature     optional, reserved: detached signature over the
- *                     whole-file SHA-256. Absent in v2.0; the backend's
- *                     existing contentHash + HMAC/Ed25519 signing remains
- *                     the authenticity gate until this section is used.
+ *     5 signature     optional key/signature section (v2.1): wrapped
+ *                     content key for encrypted packages (flags bit2,
+ *                     sections 2/3/4 ChaCha20-Poly1305 sealed) and/or
+ *                     an Ed25519 signer over the stored section hashes.
+ *                     See GameVerse-Tools docs/PACKAGE_ENCRYPTION.md.
  *   Trailer (40 bytes)
  *     32B SHA-256 of every preceding byte, then 8s "GVPKGEND"
  *
@@ -66,6 +67,18 @@ const MAX_CONTAINER_BYTES = 128 * 1024 * 1024;
 export const NativeSection = {
   Manifest: 1, Declarations: 2, Index: 3, Assets: 4, Signature: 5,
 } as const;
+
+// Format v2.1 encryption/signing flags (see docs/PACKAGE_ENCRYPTION.md
+// in GameVerse-Tools). Encrypted packages seal declarations/index/assets
+// with ChaCha20-Poly1305 under a random per-package content key wrapped
+// by the platform KEK (Worker secret); the manifest stays plaintext for
+// store listing. Plaintext v2.0 packages parse exactly as before; old
+// readers reject encrypted packages fail-closed (unknown flags).
+export const NativeFlag = {
+  KeySection: 0b001, Declarations: 0b010, Encrypted: 0b100,
+} as const;
+const ENCRYPTED_SECTION_TYPES = [2, 3, 4];
+const KEY_SECTION_ALG = "chacha20poly1305";
 
 export interface NativePackageManifest {
   format: "gameverse-package";
@@ -122,6 +135,10 @@ export interface ParsedNativePackage {
   declarations: Record<string, unknown> | null;
   assets: NativeAssetMeta[];
   files: Map<string, Uint8Array>;
+  /** True when sections are sealed; files/declarations need the key. */
+  encrypted: boolean;
+  /** Key/signature section JSON (wrapped key, signer), when present. */
+  keySection: Record<string, unknown> | null;
 }
 
 function stableStringify(value: unknown): string {
@@ -141,6 +158,162 @@ function hexToBytes(hex: string): Uint8Array {
 
 function bytesToHex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// --- ChaCha20-Poly1305 (RFC 8439) + HKDF-SHA256, pure TS -------------
+// Byte-identical to tools/gvpack.py and the C++ reader; verified against
+// the RFC 8439 A.5 vector and a gvpack-produced fixture in tests.
+// WebCrypto has no ChaCha20-Poly1305, hence the local implementation.
+const rotl32 = (v: number, n: number) => ((v << n) | (v >>> (32 - n))) >>> 0;
+
+function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array): Uint8Array {
+  const kw = new DataView(key.buffer, key.byteOffset, 32);
+  const nw = new DataView(nonce.buffer, nonce.byteOffset, 12);
+  const state = new Uint32Array(16);
+  state.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+  for (let i = 0; i < 8; i++) state[4 + i] = kw.getUint32(i * 4, true);
+  state[12] = counter;
+  for (let i = 0; i < 3; i++) state[13 + i] = nw.getUint32(i * 4, true);
+  const x = new Uint32Array(state);
+  const qr = (a: number, b: number, c: number, d: number) => {
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 16);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 12);
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 8);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 7);
+  };
+  for (let round = 0; round < 10; round++) {
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  const out = new Uint8Array(64);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < 16; i++) view.setUint32(i * 4, (x[i] + state[i]) >>> 0, true);
+  return out;
+}
+
+function chacha20Xor(key: Uint8Array, nonce: Uint8Array, counter: number,
+                     data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(data.length);
+  for (let off = 0; off < data.length; off += 64) {
+    const block = chacha20Block(key, counter++, nonce);
+    const end = Math.min(off + 64, data.length);
+    for (let i = off; i < end; i++) out[i] = data[i] ^ block[i - off];
+  }
+  return out;
+}
+
+function poly1305Mac(key32: Uint8Array, data: Uint8Array): Uint8Array {
+  const le = (bytes: Uint8Array) => {
+    let v = 0n;
+    for (let i = bytes.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i]);
+    return v;
+  };
+  const r = le(key32.subarray(0, 16)) & 0x0ffffffc0ffffffc0ffffffc0fffffffn;
+  const s = le(key32.subarray(16, 32));
+  const p = (1n << 130n) - 5n;
+  let acc = 0n;
+  for (let off = 0; off < data.length; off += 16) {
+    const chunk = data.subarray(off, Math.min(off + 16, data.length));
+    acc = ((acc + le(chunk) + (1n << BigInt(8 * chunk.length))) * r) % p;
+  }
+  let tag = (acc + s) % (1n << 128n);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) { out[i] = Number(tag & 0xffn); tag >>= 8n; }
+  return out;
+}
+
+const pad16 = (n: number) => new Uint8Array((16 - (n % 16)) % 16);
+
+export function aeadEncrypt(key: Uint8Array, nonce: Uint8Array,
+                            plaintext: Uint8Array, aad: Uint8Array): Uint8Array {
+  const polyKey = chacha20Block(key, 0, nonce).subarray(0, 32);
+  const ciphertext = chacha20Xor(key, nonce, 1, plaintext);
+  const lens = new Uint8Array(16);
+  const lv = new DataView(lens.buffer);
+  lv.setBigUint64(0, BigInt(aad.length), true);
+  lv.setBigUint64(8, BigInt(ciphertext.length), true);
+  const macData = concatBytes([aad, pad16(aad.length), ciphertext,
+                               pad16(ciphertext.length), lens]);
+  return concatBytes([ciphertext, poly1305Mac(polyKey, macData)]);
+}
+
+export function aeadDecrypt(key: Uint8Array, nonce: Uint8Array,
+                            sealed: Uint8Array, aad: Uint8Array): Uint8Array | null {
+  if (sealed.length < 16) return null;
+  const ciphertext = sealed.subarray(0, sealed.length - 16);
+  const tag = sealed.subarray(sealed.length - 16);
+  const polyKey = chacha20Block(key, 0, nonce).subarray(0, 32);
+  const lens = new Uint8Array(16);
+  const lv = new DataView(lens.buffer);
+  lv.setBigUint64(0, BigInt(aad.length), true);
+  lv.setBigUint64(8, BigInt(ciphertext.length), true);
+  const macData = concatBytes([aad, pad16(aad.length), ciphertext,
+                               pad16(ciphertext.length), lens]);
+  const expected = poly1305Mac(polyKey, macData);
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= expected[i] ^ tag[i];
+  if (diff !== 0) return null;
+  return chacha20Xor(key, nonce, 1, ciphertext);
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw", key as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, data as BufferSource));
+}
+
+async function hkdfSha256(ikm: Uint8Array, salt: Uint8Array,
+                          info: Uint8Array, length = 32): Promise<Uint8Array> {
+  const prk = await hmacSha256(salt, ikm);
+  const out: Uint8Array[] = [];
+  let block = new Uint8Array();
+  let total = 0;
+  for (let counter = 1; total < length; counter++) {
+    block = await hmacSha256(prk, concatBytes([block, info, new Uint8Array([counter])]));
+    out.push(block);
+    total += block.length;
+  }
+  return concatBytes(out).subarray(0, length);
+}
+
+const encText = (s: string) => new TextEncoder().encode(s);
+
+async function sectionKeyNonce(cek: Uint8Array, salt: Uint8Array, type: number) {
+  return {
+    key: await hkdfSha256(cek, salt, concatBytes([encText("gv-section-key-"), new Uint8Array([type])])),
+    nonce: await hkdfSha256(cek, salt, concatBytes([encText("gv-section-nonce-"), new Uint8Array([type])]), 12),
+  };
+}
+
+export async function kekKeyId(kek: Uint8Array): Promise<string> {
+  return (await sha256Hex(kek)).slice(0, 16);
+}
+
+const sectionAad = (type: number) => {
+  const aad = new Uint8Array(17); // "GV2.1-section" (13) + u32 type
+  aad.set(encText("GV2.1-section"));
+  new DataView(aad.buffer).setUint32(13, type, true);
+  return aad;
+};
+
+async function signatureDigest(
+  stored: { type: number; payload: Uint8Array }[],
+): Promise<Uint8Array> {
+  const parts = [encText("GV-SIG-v1")];
+  for (const s of [...stored].sort((a, b) => a.type - b.type)) {
+    if (s.type === NativeSection.Signature) continue;
+    const typeBytes = new Uint8Array(4);
+    new DataView(typeBytes.buffer).setUint32(0, s.type, true);
+    parts.push(typeBytes, hexToBytes(await sha256Hex(s.payload)));
+  }
+  return hexToBytes(await sha256Hex(concatBytes(parts)));
 }
 
 const KIND_BY_EXT: Record<string, { kind: NativeAssetMeta["kind"]; mime: string }> = {
@@ -215,6 +388,14 @@ export async function buildNativePackage(input: {
   declarations: Record<string, unknown>;
   files: Map<string, Uint8Array>;
   limits?: Partial<PackageLimits>;
+  /**
+   * Seal declarations/index/assets under a fresh random content key
+   * wrapped by this 32-byte platform KEK (Worker secret, never shipped
+   * to developers/clients). Encrypted builds are non-deterministic.
+   * cek/salt/wrapNonce overrides exist for cross-language test fixtures.
+   */
+  encrypt?: { kek: Uint8Array; cek?: Uint8Array; salt?: Uint8Array;
+              wrapNonce?: Uint8Array };
 }): Promise<BuiltNativePackage> {
   const limits = { ...DEFAULT_PACKAGE_LIMITS, ...(input.limits ?? {}) };
   const report = validateNativeContents(input.manifest, input.files, limits);
@@ -247,6 +428,32 @@ export async function buildNativePackage(input: {
     { type: NativeSection.Index, payload: indexBytes },
     { type: NativeSection.Assets, payload: assetsBlob },
   ];
+  let flags = NativeFlag.Declarations;
+  if (input.encrypt) {
+    const { kek } = input.encrypt;
+    if (kek.length !== 32) throw new Error("encryption KEK must be 32 bytes");
+    const cek = input.encrypt.cek ?? crypto.getRandomValues(new Uint8Array(32));
+    const salt = input.encrypt.salt ?? crypto.getRandomValues(new Uint8Array(16));
+    const wrapNonce = input.encrypt.wrapNonce ??
+      crypto.getRandomValues(new Uint8Array(12));
+    for (const section of sections) {
+      if (!ENCRYPTED_SECTION_TYPES.includes(section.type)) continue;
+      const { key, nonce } = await sectionKeyNonce(cek, salt, section.type);
+      section.payload = aeadEncrypt(key, nonce, section.payload,
+                                    sectionAad(section.type));
+    }
+    const keyId = await kekKeyId(kek);
+    const keySection = {
+      alg: KEY_SECTION_ALG, kdf: "hkdf-sha256", keyId,
+      salt: bytesToHex(salt), wrapNonce: bytesToHex(wrapNonce),
+      wrappedKey: bytesToHex(aeadEncrypt(
+        kek, wrapNonce, cek, concatBytes([encText("GV-KEK-WRAP-v1"),
+                                          encText(keyId)]))),
+    };
+    sections.push({ type: NativeSection.Signature,
+                    payload: enc.encode(stableStringify(keySection)) });
+    flags |= NativeFlag.KeySection | NativeFlag.Encrypted;
+  }
   const align8 = (n: number) => Math.ceil(n / 8) * 8;
   let cursor = HEADER_SIZE + sections.length * SECTION_ENTRY_SIZE;
   const placed = sections.map((s) => {
@@ -263,7 +470,7 @@ export async function buildNativePackage(input: {
   out.set(NATIVE_PACKAGE_MAGIC, 0);
   view.setUint16(8, NATIVE_PACKAGE_FORMAT_VERSION, true);
   view.setUint16(10, HEADER_SIZE, true);
-  view.setUint32(12, 0b10, true); // declarations present, no signature section
+  view.setUint32(12, flags, true);
   view.setUint32(16, sections.length, true);
   view.setBigUint64(24, BigInt(totalSize), true);
   view.setBigUint64(32, BigInt(HEADER_SIZE), true);
@@ -294,20 +501,27 @@ export async function buildNativePackage(input: {
  */
 export async function parseNativePackage(
   input: Uint8Array,
-  opts?: { limits?: Partial<PackageLimits> },
+  opts?: { limits?: Partial<PackageLimits>;
+           /** Platform KEK: unwraps the content key (server/audit). */
+           kek?: Uint8Array;
+           /** Content key delivered to an authenticated app session. */
+           cek?: Uint8Array },
 ): Promise<ParsedNativePackage> {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const files = new Map<string, Uint8Array>();
+  let encrypted = false;
+  let keySection: Record<string, unknown> | null = null;
   const fail = (manifest: NativePackageManifest | null = null,
     declarations: Record<string, unknown> | null = null,
     assets: NativeAssetMeta[] = []): ParsedNativePackage => ({
-    ok: false, report: { ok: false, errors, warnings }, manifest, declarations, assets, files,
+    ok: false, report: { ok: false, errors, warnings }, manifest, declarations,
+    assets, files, encrypted, keySection,
   });
   const err = (code: string, message: string, path?: string) =>
     errors.push(path ? { code, message, path } : { code, message });
 
-  if (!isNativePackage(input)) { err("magic", "Not a native .gvpkg (bad magic)"); return fail(); }
+  if (!isNativePackage(input)) { err("magic", "Not a native .gv (bad magic)"); return fail(); }
   if (input.length < HEADER_SIZE + TRAILER_SIZE) { err("truncated", "Container too small"); return fail(); }
   if (input.length > MAX_CONTAINER_BYTES) { err("package-too-large", "Container exceeds size limit"); return fail(); }
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
@@ -319,15 +533,14 @@ export async function parseNativePackage(
     err("format-version", `Unsupported native formatVersion ${view.getUint16(8, true)}`); return fail();
   }
   if (view.getUint16(10, true) !== HEADER_SIZE) { err("header", "Bad header size"); return fail(); }
-  // Format v2.0: only bit1 (declarations) is defined. Bit0 claims a
-  // signature section, which is reserved/unused and never verified
-  // here -- fail closed. Authenticity is the server-published
-  // manifest Ed25519 signature, checked before install.
   const flags = view.getUint32(12, true);
-  if ((flags & ~0b10) !== 0) {
-    err("header", "Unsupported header flags (signature section reserved in v2.0)");
+  const knownFlags = NativeFlag.KeySection | NativeFlag.Declarations |
+    NativeFlag.Encrypted;
+  if ((flags & ~knownFlags) !== 0) {
+    err("header", "Unsupported header flags");
     return fail();
   }
+  encrypted = (flags & NativeFlag.Encrypted) !== 0;
   const sectionCount = view.getUint32(16, true);
   const totalSize = u64(24);
   const tableOffset = u64(32);
@@ -353,10 +566,9 @@ export async function parseNativePackage(
     const at = tableOffset + i * SECTION_ENTRY_SIZE;
     const type = view.getUint32(at, true);
     if (type !== NativeSection.Manifest && type !== NativeSection.Declarations &&
-        type !== NativeSection.Index && type !== NativeSection.Assets) {
-      // Includes Signature (5, reserved/unverified in v2.0) and any
-      // unknown/future section type: fail closed.
-      err("sections", `Unsupported section type ${type} (signature reserved in v2.0)`);
+        type !== NativeSection.Index && type !== NativeSection.Assets &&
+        type !== NativeSection.Signature) {
+      err("sections", `Unsupported section type ${type}`);
       continue;
     }
     const offset = u64(at + 8);
@@ -377,6 +589,86 @@ export async function parseNativePackage(
     if (!sections.has(required)) err("sections", `Missing required section ${required}`);
   }
   if (errors.length > 0 && !sections.has(NativeSection.Manifest)) return fail();
+
+  // Key/signature section (v2.1): unwrap + decrypt, verify signer.
+  const rawStored = [...sections.entries()].map(([type, payload]) => ({ type, payload }));
+  if (sections.has(NativeSection.Signature)) {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(
+        sections.get(NativeSection.Signature)));
+      if (parsed && typeof parsed === "object") keySection = parsed;
+      else err("sections", "Key section is not a JSON object");
+    } catch { err("unparseable", "Signature/key section is not valid JSON"); }
+  }
+  if (((flags & NativeFlag.KeySection) !== 0) !== sections.has(NativeSection.Signature)) {
+    err("header", "Header signature/key-section flag does not match sections");
+  }
+  if (encrypted) {
+    if (!keySection || keySection.alg !== KEY_SECTION_ALG) {
+      err("encrypted", "Encrypted package has no usable key section");
+      return fail();
+    }
+    let cek = opts?.cek ?? null;
+    if (!cek && opts?.kek) {
+      if (keySection.keyId !== await kekKeyId(opts.kek)) {
+        err("encrypted", `Package was encrypted for a different key (keyId ${String(keySection.keyId)})`);
+        return fail();
+      }
+      try {
+        cek = aeadDecrypt(opts.kek, hexToBytes(String(keySection.wrapNonce)),
+          hexToBytes(String(keySection.wrappedKey)),
+          concatBytes([encText("GV-KEK-WRAP-v1"), encText(String(keySection.keyId))]));
+      } catch { cek = null; }
+      if (!cek || cek.length !== 32) {
+        err("encrypted", "Content key unwrap failed (wrong KEK or tampered key section)");
+        return fail();
+      }
+    }
+    if (!cek) {
+      err("encrypted", "Encrypted package: platform key required to decode");
+      // Manifest is plaintext by design; expose only that.
+      let manifestOnly: NativePackageManifest | null = null;
+      try {
+        manifestOnly = JSON.parse(new TextDecoder().decode(
+          sections.get(NativeSection.Manifest)));
+      } catch { /* reported below by caller via ok=false */ }
+      return fail(manifestOnly);
+    }
+    let salt: Uint8Array;
+    try { salt = hexToBytes(String(keySection.salt)); }
+    catch { err("encrypted", "Key section salt missing/invalid"); return fail(); }
+    for (const type of ENCRYPTED_SECTION_TYPES) {
+      const sealed = sections.get(type);
+      if (!sealed) continue;
+      const { key, nonce } = await sectionKeyNonce(cek, salt, type);
+      const plain = aeadDecrypt(key, nonce, sealed, sectionAad(type));
+      if (!plain) {
+        err("encrypted", `Section ${type} decryption failed (wrong key or tampered ciphertext)`);
+        return fail();
+      }
+      sections.set(type, plain);
+    }
+  }
+  const signer = (keySection?.signer ?? null) as
+    { alg?: string; publicKey?: string; signature?: string } | null;
+  if (signer !== null) {
+    let okSig = false;
+    try {
+      if (signer.alg === "ed25519" && signer.publicKey && signer.signature) {
+        const publicKey = await crypto.subtle.importKey(
+          "raw", hexToBytes(signer.publicKey) as BufferSource,
+          { name: "Ed25519" }, false, ["verify"]);
+        okSig = await crypto.subtle.verify(
+          { name: "Ed25519" }, publicKey,
+          hexToBytes(signer.signature) as BufferSource,
+          await signatureDigest(rawStored) as BufferSource);
+      }
+    } catch { okSig = false; }
+    if (!okSig) {
+      err("signature", "Package Ed25519 signature invalid");
+      return fail();
+    }
+  }
 
   const parseJsonSection = (type: number): unknown => {
     const raw = sections.get(type);
@@ -421,7 +713,7 @@ export async function parseNativePackage(
   return {
     ok: errors.length === 0,
     report: { ok: errors.length === 0, errors, warnings },
-    manifest, declarations, assets, files,
+    manifest, declarations, assets, files, encrypted, keySection,
   };
 }
 
