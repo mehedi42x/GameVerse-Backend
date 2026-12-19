@@ -4522,8 +4522,22 @@ export default {
       return new Response(null, { status: 204, headers: cors });
     }
     const reply = (r: Response) => {
+      // A handler may deliberately mark a public, embeddable resource
+      // (the game banner image) cross-origin; the website lives on
+      // pages.dev and this API on workers.dev, i.e. different sites,
+      // so the default CORP same-site would make browsers block the
+      // <img>. Preserve such explicit overrides instead of clobbering.
+      const corp = r.headers.get("cross-origin-resource-policy");
+      const acao = r.headers.get("access-control-allow-origin");
       for (const [k, v] of Object.entries(cors)) r.headers.set(k, v);
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) r.headers.set(k, v);
+      if (corp) r.headers.set("cross-origin-resource-policy", corp);
+      if (acao) {
+        r.headers.set("access-control-allow-origin", acao);
+        // "*" must not be combined with credentialed CORS.
+        if (acao === "*")
+          r.headers.delete("access-control-allow-credentials");
+      }
       return r;
     };
     if (csrfBlocked(req, env.ALLOWED_ORIGIN))
@@ -5558,6 +5572,11 @@ export default {
           // thumbnail_url carries ?v=<banner hash>, so a changed
           // banner gets a new URL; this response may cache hard.
           "cache-control": "public, max-age=86400, immutable",
+          // Public catalogue artwork: embeddable as an <img> from the
+          // website (different site: pages.dev vs workers.dev) and
+          // the app. Without cross-origin CORP the browser blocks it.
+          "cross-origin-resource-policy": "cross-origin",
+          "access-control-allow-origin": "*",
         };
         if (typeof obj.size === "number") {
           headers["content-length"] = String(obj.size);

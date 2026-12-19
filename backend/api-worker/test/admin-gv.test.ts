@@ -309,6 +309,13 @@ test("banner upload sets thumbnail_url and GET banner serves it", async () => {
   assert.equal(served.headers.get("content-type"), "image/png");
   assert.match(served.headers.get("cache-control") ?? "",
     /public, max-age=86400/);
+  // Embeddable from the website, which is a different site
+  // (pages.dev) than this API (workers.dev): CORP must allow it.
+  assert.equal(served.headers.get("cross-origin-resource-policy"),
+    "cross-origin");
+  assert.equal(served.headers.get("access-control-allow-origin"), "*");
+  assert.equal(served.headers.get("access-control-allow-credentials"),
+    null);
   // No banner stored for an unknown game -> 404 JSON.
   const missing = await get("/api/games/no-such-game/banner");
   assert.equal(missing.status, 404);

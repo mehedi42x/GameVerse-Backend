@@ -382,5 +382,11 @@ export function assetDownloadHeaders(
     "cache-control": opts.publicRead
       ? "public, max-age=31536000, immutable"
       : "private, no-store",
+    // Public assets are embeddable cross-site (website pages.dev vs
+    // API workers.dev); owner-only assets keep the same-site default.
+    ...(opts.publicRead ? {
+      "cross-origin-resource-policy": "cross-origin",
+      "access-control-allow-origin": "*",
+    } : {}),
   };
 }
