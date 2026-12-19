@@ -1986,7 +1986,7 @@ const RUNTIME_TOP_KEYS = [
   "version", "enabled", "capabilities", "variables", "formulas",
   "player", "entities", "prefabs", "zones", "terrain", "inputActions",
   "hud", "quests", "dialogues", "economy", "events", "multiplayer", "character",
-  "actionButtons", "save",
+  "actionButtons", "save", "ownerPlots", "trainingStations",
 ] as const;
 const RUNTIME_PLAYER_KEYS = [
   "health", "stamina", "inventory", "currencies", "tags",
@@ -2996,6 +2996,186 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       && typeof rt.save.offlineProgress !== "boolean"
       && !isRecord(rt.save.offlineProgress)) {
       return "scene.runtime.save.offlineProgress must be a boolean or object";
+    }
+  }
+  // Generic owner plots + training stations: a game declares plots
+  // bound to room-member slots (board label with {owner} placeholder,
+  // centre/spawn) and stations that continuously add to a declared
+  // variable while the player stands in radius, with dynamic moving
+  // parts (belt stripes / spoked wheels). Bounded like every other
+  // runtime declaration; no game concept lives in the platform.
+  const rtPoint = (v: unknown, at: string): string | null => {
+    if (!isRecord(v)) return `${at} must be an {x, y, z} object`;
+    for (const key of Object.keys(v)) {
+      if (!["x", "y", "z"].includes(key)) {
+        return `${at}.${key} is not part of the point schema (x, y, z)`;
+      }
+    }
+    for (const axis of ["x", "y", "z"] as const) {
+      if (!isNum(v[axis]) || !bounded(v[axis], 1e6)) {
+        return `${at}.${axis} must be a finite number within ±1000000`;
+      }
+    }
+    return null;
+  };
+  const rtSlot = (v: unknown, at: string): string | null =>
+    v === undefined || sysInt(v, 0, PLATFORM.maxPlayersPerRoom - 1)
+      ? null
+      : `${at} must be an integer slot between 0 and ${PLATFORM.maxPlayersPerRoom - 1}`;
+  if (rt.ownerPlots !== undefined) {
+    if (!Array.isArray(rt.ownerPlots) || rt.ownerPlots.length > 64) {
+      return "scene.runtime.ownerPlots must be an array of at most 64 plots";
+    }
+    const seen = new Set<string>();
+    for (const [i, plot] of rt.ownerPlots.entries()) {
+      const at = `scene.runtime.ownerPlots[${i}]`;
+      if (!isRecord(plot)) return `${at} must be an object`;
+      for (const key of Object.keys(plot)) {
+        if (!["id", "slot", "board", "center", "radius", "spawn",
+          "label", "emptyLabel"].includes(key)) {
+          return `${at}.${key} is not part of the owner plot schema `
+            + "(id, slot, board, center, radius, spawn, label, emptyLabel)";
+        }
+      }
+      if (!rtId(plot.id)) return `${at}.id must be an id of 1-64 characters`;
+      if (seen.has(plot.id)) return `${at}.id "${plot.id}" is duplicated; owner plot ids must be unique`;
+      seen.add(plot.id);
+      const slotErr = rtSlot(plot.slot, `${at}.slot`);
+      if (slotErr) return slotErr;
+      for (const f of ["board", "center", "spawn"] as const) {
+        if (plot[f] !== undefined) {
+          const err = rtPoint(plot[f], `${at}.${f}`);
+          if (err) return err;
+        }
+      }
+      if (plot.radius !== undefined
+        && (!isNum(plot.radius) || plot.radius <= 0 || plot.radius > 10000)) {
+        return `${at}.radius must be a finite number between 0 and 10000`;
+      }
+      for (const f of ["label", "emptyLabel"] as const) {
+        if (plot[f] !== undefined && !rtStr(plot[f], 128)) {
+          return `${at}.${f} must be a string of 1-128 characters, no HTML`;
+        }
+      }
+    }
+  }
+  if (rt.trainingStations !== undefined) {
+    if (!Array.isArray(rt.trainingStations)
+      || rt.trainingStations.length > 64) {
+      return "scene.runtime.trainingStations must be an array of at most 64 stations";
+    }
+    const seen = new Set<string>();
+    let totalParts = 0;
+    for (const [i, station] of rt.trainingStations.entries()) {
+      const at = `scene.runtime.trainingStations[${i}]`;
+      if (!isRecord(station)) return `${at} must be an object`;
+      for (const key of Object.keys(station)) {
+        if (!["id", "slot", "point", "radius", "variable", "gainPerSec",
+          "baseVisualSpeed", "visualSpeedPerPoint", "maxVisualSpeed",
+          "facingYawDeg", "movingParts"].includes(key)) {
+          return `${at}.${key} is not part of the training station schema `
+            + "(id, slot, point, radius, variable, gainPerSec, "
+            + "baseVisualSpeed, visualSpeedPerPoint, maxVisualSpeed, "
+            + "facingYawDeg, movingParts)";
+        }
+      }
+      if (!rtId(station.id)) return `${at}.id must be an id of 1-64 characters`;
+      if (seen.has(station.id)) return `${at}.id "${station.id}" is duplicated; training station ids must be unique`;
+      seen.add(station.id);
+      const slotErr = rtSlot(station.slot, `${at}.slot`);
+      if (slotErr) return slotErr;
+      if (station.point !== undefined) {
+        const err = rtPoint(station.point, `${at}.point`);
+        if (err) return err;
+      }
+      if (station.radius !== undefined
+        && (!isNum(station.radius) || station.radius <= 0
+          || station.radius > 1000)) {
+        return `${at}.radius must be a finite number between 0 and 1000`;
+      }
+      if (station.variable !== undefined && !rtId(station.variable)) {
+        return `${at}.variable must be a variable id of 1-64 characters`;
+      }
+      for (const [f, max] of [["gainPerSec", 10000],
+        ["baseVisualSpeed", 1000], ["visualSpeedPerPoint", 100],
+        ["maxVisualSpeed", 1000]] as const) {
+        if (station[f] !== undefined
+          && (!isNum(station[f]) || station[f] < 0 || station[f] > max)) {
+          return `${at}.${f} must be a finite number between 0 and ${max}`;
+        }
+      }
+      if (station.facingYawDeg !== undefined
+        && (!isNum(station.facingYawDeg)
+          || !bounded(station.facingYawDeg, 36000))) {
+        return `${at}.facingYawDeg must be a finite number within ±36000`;
+      }
+      if (station.movingParts !== undefined) {
+        if (!Array.isArray(station.movingParts)
+          || station.movingParts.length > 512) {
+          return `${at}.movingParts must be an array of at most 512 parts`;
+        }
+        totalParts += station.movingParts.length;
+        if (totalParts > 512) {
+          return "scene.runtime.trainingStations movingParts must total at most 512 parts";
+        }
+        const partSeen = new Set<string>();
+        for (const [j, part] of station.movingParts.entries()) {
+          const pat = `${at}.movingParts[${j}]`;
+          if (!isRecord(part)) return `${pat} must be an object`;
+          for (const key of Object.keys(part)) {
+            if (!["id", "kind", "x", "y", "z", "sx", "sy", "sz", "color",
+              "axis", "range", "phase", "radius", "spokes"].includes(key)) {
+              return `${pat}.${key} is not part of the moving part schema `
+                + "(id, kind, x, y, z, sx, sy, sz, color, axis, range, "
+                + "phase, radius, spokes)";
+            }
+          }
+          if (!rtId(part.id)) return `${pat}.id must be an id of 1-64 characters`;
+          if (partSeen.has(part.id)) return `${pat}.id "${part.id}" is duplicated; moving part ids must be unique per station`;
+          partSeen.add(part.id);
+          if (part.kind !== "belt" && part.kind !== "wheel") {
+            return `${pat}.kind must be "belt" or "wheel"`;
+          }
+          for (const axis of ["x", "y", "z"] as const) {
+            if (part[axis] !== undefined
+              && (!isNum(part[axis]) || !bounded(part[axis], 1e6))) {
+              return `${pat}.${axis} must be a finite number within ±1000000`;
+            }
+          }
+          for (const size of ["sx", "sy", "sz"] as const) {
+            if (part[size] !== undefined
+              && (!isNum(part[size]) || part[size] <= 0
+                || part[size] > 10000)) {
+              return `${pat}.${size} must be a finite number between 0 and 10000`;
+            }
+          }
+          if (part.color !== undefined
+            && (typeof part.color !== "string"
+              || !HEX_COLOR_RE.test(part.color))) {
+            return `${pat}.color must be a #hex colour`;
+          }
+          if (part.axis !== undefined
+            && !["x", "y", "z"].includes(part.axis as string)) {
+            return `${pat}.axis must be "x", "y" or "z"`;
+          }
+          if (part.range !== undefined
+            && (!isNum(part.range) || part.range < 0 || part.range > 10000)) {
+            return `${pat}.range must be a finite number between 0 and 10000`;
+          }
+          if (part.phase !== undefined
+            && (!isNum(part.phase) || !bounded(part.phase, 10000))) {
+            return `${pat}.phase must be a finite number within ±10000`;
+          }
+          if (part.radius !== undefined
+            && (!isNum(part.radius) || part.radius <= 0
+              || part.radius > 10000)) {
+            return `${pat}.radius must be a finite number between 0 and 10000`;
+          }
+          if (part.spokes !== undefined && !sysInt(part.spokes, 0, 64)) {
+            return `${pat}.spokes must be an integer between 0 and 64`;
+          }
+        }
+      }
     }
   }
   return null;

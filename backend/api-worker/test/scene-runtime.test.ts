@@ -400,3 +400,280 @@ test("runtime: declaredLobbyCapacity reads runtime before growGrid/manifest", ()
     runtime: { multiplayer: { maxPlayers: 1 } },
   }), JSON.stringify({ maxPlayers: 20 })), 1); // solo lobby, developer choice
 });
+
+test("runtime: character design/animations + actionButtons validate, preserve, bounds", async () => {
+  const { normalizeSceneSystems } = await import("../src/index.ts");
+  const part = { shape: "box", x: 0, y: 1, z: 0, sx: 0.5, sy: 0.5,
+    sz: 0.5, color: "#112233", texture: "none", pitch: 0, seg: 8,
+    shade: 1 };
+  const rt = clone(goodRuntime);
+  rt.character = {
+    walkSpeed: 5, sprintSpeed: 7, scale: 1.1,
+    design: { tint: "#ff8800", parts: [part,
+      { shape: "sphere", color: "$accent", texture: "metal" }] },
+    animations: {
+      dance: { speed: 1.5, bob: 0.1, lean: 10, spin: 90, duration: 2 },
+      wave: { speed: 0.25, bob: 0, lean: -45 },
+      cheer: { speed: 3, bob: 0.3, lean: 45 },
+    },
+  };
+  rt.actionButtons = [
+    { id: "dance", label: "Dance", icon: "star", action: "dance",
+      key: "KeyF", anchor: "bottom-right", animation: "dance" },
+    { id: "wave-btn", anchor: { x: 10, y: 20 } },
+  ];
+  assert.equal(validateScene(withRuntime(rt)), null);
+  assert.equal(validateSceneRuntime(rt), null);
+  // Preserved exactly through storage normalization (deploy stores
+  // normalizeSceneSystems(scene) JSON; manifest carries no copy).
+  const stored = normalizeSceneSystems(withRuntime(clone(rt)));
+  assert.deepEqual((stored as any).runtime.character, rt.character);
+  assert.deepEqual((stored as any).runtime.actionButtons, rt.actionButtons);
+
+  const bad = (mutate: (r: any) => void, re: RegExp, label: string) => {
+    const r = clone(rt);
+    mutate(r);
+    assert.match(validateScene(withRuntime(r))!, re, label);
+  };
+  // Design bounds/schema.
+  bad((r) => { r.character.design.tint = "orange"; }, /design\.tint/, "tint");
+  bad((r) => { r.character.design.tint = "#ff88"; }, /design\.tint/, "tint short");
+  bad((r) => { r.character.design.parts =
+    Array.from({ length: 65 }, () => clone(part)); }, /at most 64 parts/, "parts cap");
+  bad((r) => { r.character.design.parts[0].shape = "torus"; },
+    /parts\[0\]\.shape/, "shape");
+  bad((r) => { r.character.design.parts[0].x = 101; }, /parts\[0\]\.x/, "x bound");
+  bad((r) => { r.character.design.parts[0].seg = 33; }, /parts\[0\]\.seg/, "seg");
+  bad((r) => { r.character.design.parts[0].color = "red"; },
+    /parts\[0\]\.color/, "color");
+  bad((r) => { r.character.design.parts[0].texture = "characters/boy.glb"; },
+    /protected|parts\[0\]\.texture/, "protected texture path");
+  bad((r) => { r.character.design.model = "assets/robot.glb"; },
+    /design\.model/, "design model smuggle");
+  bad((r) => { r.character.model = "assets/robot.glb"; },
+    /character\.model/, "character model smuggle");
+  bad((r) => { r.character.movement = "fly"; }, /character\.movement/, "movement");
+  bad((r) => { r.character.jumpPower = 99; }, /character\.jumpPower/, "jump");
+  // Animation bounds (speed .25-3, bob 0-.3, lean -45..45).
+  bad((r) => { r.character.animations.dance.speed = 3.1; },
+    /animations\.dance\.speed/, "speed hi");
+  bad((r) => { r.character.animations.dance.speed = 0.1; },
+    /animations\.dance\.speed/, "speed lo");
+  bad((r) => { r.character.animations.dance.bob = 0.31; },
+    /animations\.dance\.bob/, "bob");
+  bad((r) => { r.character.animations.dance.lean = 46; },
+    /animations\.dance\.lean/, "lean");
+  bad((r) => { r.character.animations.dance.spin = 99999; },
+    /animations\.dance\.spin/, "spin");
+  bad((r) => { r.character.animations.dance.duration = -1; },
+    /animations\.dance\.duration/, "duration");
+  bad((r) => { r.character.animations.dance.model = "x.glb"; },
+    /animations\.dance\.model/, "anim extra key");
+  bad((r) => { r.character.animations = Object.fromEntries(
+    Array.from({ length: 65 }, (_, i) => [`a${i}`, {}])); },
+    /at most 64 (animations|fields)/, "anim cap");
+  // Action buttons: protected default ids + schema/bounds.
+  for (const id of ["jump", "run", "sit", "lie", "context", "joystick",
+    "camera", "chat", "mic", "speaker", "settings", "exit",
+    "Jump", "SETTINGS"]) {
+    bad((r) => { r.actionButtons = [{ id }]; },
+      /protected default button/, `protected id ${id}`);
+  }
+  bad((r) => { r.actionButtons.push(clone(r.actionButtons[0])); },
+    /duplicated/, "button dup");
+  bad((r) => { r.actionButtons =
+    Array.from({ length: 65 }, (_, i) => ({ id: `b${i}` })); },
+    /at most 64 buttons/, "button cap");
+  bad((r) => { r.actionButtons[0].controls = {}; },
+    /engine-controlled|action button schema/, "button controls smuggle");
+  bad((r) => { r.actionButtons[0].icon = "characters/boy.glb"; },
+    /protected|actionButtons\[0\]\.icon/, "protected icon path");
+  bad((r) => { r.actionButtons[0].label = "<b>Dance</b>"; },
+    /actionButtons\[0\]\.label|no HTML/, "label html");
+  // No exemption outside scene.runtime: manifest + scene top level.
+  assert.match(validateDeployManifest(
+    { character: { design: { tint: "#ff8800" } } }, "Game")!, /protected/);
+  assert.match(validateDeployManifest(
+    { actionButtons: [{ id: "dance", animation: "dance" }] }, "Game")!,
+    /protected/);
+  assert.match(validateScene({ ...baseScene,
+    character: { design: { tint: "#ff8800" } } })!, /protected/);
+});
+
+test("runtime: Egg-style character tuning + dynamic speed rule", async () => {
+  const { normalizeSceneSystems } = await import("../src/index.ts");
+  // Egg Heist style: speed training points raise walk speed, capped.
+  const eggRuntime = {
+    version: 1, enabled: true,
+    variables: { speedPoints: 0, eggs: 0 },
+    character: {
+      walkSpeed: 4.2, sprintSpeed: 6.5, scale: 1,
+      jumpHeight: 1.4, jumpPower: 8, useJumpPower: false,
+      gravity: 22, maxHealth: 150, health: 150,
+      autoJump: false, canSit: true, canProne: false,
+      speedRule: { variable: "speedPoints", perPoint: 0.05,
+        maxSpeed: 18, appliesTo: "walk" },
+      design: { tint: "#ffd166" },
+      animations: { carry: { speed: 1.2, bob: 0.05 } },
+    },
+  };
+  assert.equal(validateScene(withRuntime(eggRuntime)), null);
+  assert.equal(validateSceneRuntime(eggRuntime), null);
+  const stored = normalizeSceneSystems(withRuntime(clone(eggRuntime)));
+  assert.deepEqual((stored as any).runtime.character,
+    eggRuntime.character);
+  // Boundary values are accepted.
+  for (const character of [
+    { walkSpeed: 0 }, { walkSpeed: 50 }, { sprintSpeed: 0 },
+    { sprintSpeed: 50 },
+    { scale: 0.5 }, { scale: 2.5 }, { jumpHeight: 0 },
+    { jumpHeight: 10 }, { jumpPower: 0 }, { jumpPower: 30 },
+    { gravity: 0 }, { gravity: 100 }, { maxHealth: 1, health: 0 },
+    { maxHealth: 1000000, health: 1000000 },
+    { healthRegenPerSec: -1000 }, { healthRegenPerSec: 1000 },
+    { speedVariable: "points", speedPerPoint: -10,
+      maxWalkSpeed: 0 },
+    { speedVariable: "vars.points", speedPerPoint: 10,
+      maxWalkSpeed: 50 },
+    { autoJump: true, canSit: false, canProne: true },
+    { speedRule: { variable: "speedPoints", perPoint: 5,
+      baseSpeed: 0.5, maxSpeed: 50, appliesTo: "both" } },
+    { sprintSpeed: 9, speedRule: { variable: "speedPoints",
+      perPoint: 0.1, maxSpeed: 9, appliesTo: "sprint" } },
+  ]) {
+    assert.equal(validateScene(withRuntime(
+      { version: 1, variables: { speedPoints: 0 }, character })),
+      null, JSON.stringify(character));
+  }
+
+  const bad = (mutate: (r: any) => void, re: RegExp, label: string) => {
+    const r = clone(eggRuntime);
+    mutate(r);
+    assert.match(validateScene(withRuntime(r))!, re, label);
+  };
+  // Every numeric field is bounded on both sides + type-checked.
+  const outOfRange: [string, unknown][] = [
+    ["walkSpeed", -0.01], ["walkSpeed", 50.01], ["walkSpeed", "fast"],
+    ["sprintSpeed", -0.01], ["sprintSpeed", 50.01],
+    ["scale", 0.49], ["scale", 2.51],
+    ["jumpHeight", -0.1], ["jumpHeight", 10.01],
+    ["jumpPower", -1], ["jumpPower", 30.01], ["jumpPower", 99],
+    ["gravity", -22], ["gravity", 100.01],
+    ["maxHealth", 0], ["maxHealth", 1000001],
+    ["health", -1], ["health", 1000001],
+    ["healthRegenPerSec", -1001], ["healthRegenPerSec", 1001],
+    ["speedPerPoint", -10.01], ["speedPerPoint", 10.01],
+    ["maxWalkSpeed", -1], ["maxWalkSpeed", 50.01],
+    ["speedVariable", "characters/boy.glb"],
+    ["speedVariable", ""], ["speedVariable", 42],
+  ];
+  for (const [field, value] of outOfRange) {
+    bad((r) => { r.character[field] = value; },
+      new RegExp(`character\\.${field}`), `${field}=${String(value)}`);
+  }
+  bad((r) => { r.character.health = 151; }, /health must be <=/,
+    "health above maxHealth");
+  for (const field of ["useJumpPower", "autoJump", "canSit", "canProne"]) {
+    bad((r) => { r.character[field] = "yes"; },
+      new RegExp(`character\\.${field} must be a boolean`), field);
+  }
+  // Dynamic speed rule: bounded, capped, plain variable name only.
+  bad((r) => { delete r.character.speedRule.maxSpeed; },
+    /speedRule\.maxSpeed is required/, "uncapped speed rule");
+  bad((r) => { r.character.speedRule.perPoint = 0; },
+    /speedRule\.perPoint/, "perPoint zero");
+  bad((r) => { r.character.speedRule.perPoint = 5.01; },
+    /speedRule\.perPoint/, "perPoint hi");
+  bad((r) => { r.character.speedRule.perPoint = -0.05; },
+    /speedRule\.perPoint/, "perPoint negative");
+  bad((r) => { r.character.speedRule.maxSpeed = 50.01; },
+    /speedRule\.maxSpeed/, "maxSpeed hi");
+  bad((r) => { r.character.speedRule.maxSpeed = 4; },
+    /maxSpeed must be >=/, "maxSpeed below base");
+  bad((r) => { r.character.speedRule.baseSpeed = 19;
+    r.character.speedRule.maxSpeed = 18; },
+    /maxSpeed must be >=/, "maxSpeed below declared base");
+  bad((r) => { r.character.speedRule.variable = "characters/boy.glb"; },
+    /speedRule\.variable/, "protected path as variable");
+  bad((r) => { r.character.speedRule.variable = "variables.speedPoints"; },
+    /speedRule\.variable/, "dotted variable path");
+  bad((r) => { r.character.speedRule.appliesTo = "fly"; },
+    /speedRule\.appliesTo/, "appliesTo enum");
+  bad((r) => { r.character.speedRule.formula = "speedPoints * 99"; },
+    /speedRule\.formula/, "speedRule extra key");
+  // Audit protection remains: model/rig/movement/controls/paths and
+  // unknown keys can never ride along inside character.
+  for (const key of ["model", "rig", "movement", "controller",
+    "avatar", "boy", "girl", "controls", "hud", "camera",
+    "speed", "runSpeed", "jumpVelocity", "gravityScale"]) {
+    bad((r) => { r.character[key] = "characters/boy.glb"; },
+      new RegExp(`character\\.${key}|protected|engine-controlled`), key);
+  }
+  // No exemption outside scene.runtime.character.
+  assert.match(validateScene({ ...baseScene,
+    character: { walkSpeed: 5 } })!, /protected/);
+  assert.match(validateDeployManifest(
+    { runtime: { character: { walkSpeed: 5 } } }, "Game")!,
+    /protected/);
+  const playerBad = clone(eggRuntime) as any;
+  playerBad.player = { jumpPower: 8 };
+  assert.match(validateScene(withRuntime(playerBad))!, /protected/);
+});
+
+test("runtime ownerPlots/trainingStations: bounded generic declarations", () => {
+  const plot = { id: "owner-plot-0", slot: 0,
+    board: { x: -5.7, y: 2.6, z: -19.6 },
+    center: { x: -19.5, y: 0, z: -24 }, radius: 15.5,
+    spawn: { x: -19.5, y: 1, z: -24 },
+    label: "{owner}'s Base", emptyLabel: "Empty Base" };
+  const station = { id: "training-0", slot: 0,
+    point: { x: -7.4, y: 0.6, z: -24 }, radius: 1.6,
+    variable: "speedPoints", gainPerSec: 2, baseVisualSpeed: 4.2,
+    visualSpeedPerPoint: 0.02, maxVisualSpeed: 18, facingYawDeg: 180,
+    movingParts: [
+      { id: "land0-belt-1", kind: "belt", x: -7.4, y: 0.7, z: -24,
+        sx: 1.8, sy: 0.06, sz: 0.34, color: "#e5e7eb", axis: "z",
+        range: 4.2, phase: 0 },
+      { id: "land0-wheel-front", kind: "wheel", x: -7.4, y: 0.45,
+        z: -26.1, radius: 0.35, color: "#ef4444", axis: "x", spokes: 6 },
+    ] };
+  const ok = { version: 1, variables: { speedPoints: 0 },
+    ownerPlots: [plot], trainingStations: [station] };
+  assert.equal(validateSceneRuntime(ok), null);
+  assert.equal(validateScene({ ...baseScene, runtime: ok }), null);
+  const bad = (mutate: (r: any) => void, re: RegExp, why: string) => {
+    const r = JSON.parse(JSON.stringify(ok));
+    mutate(r);
+    assert.match(validateSceneRuntime(r)!, re, why);
+  };
+  bad((r) => { r.ownerPlots = Array.from({ length: 65 },
+    (_, i) => ({ ...plot, id: `p-${i}` })); }, /ownerPlots.*64/, "plots cap");
+  bad((r) => { r.trainingStations = Array.from({ length: 65 },
+    (_, i) => ({ ...station, id: `s-${i}`, movingParts: [] })); },
+    /trainingStations.*64/, "stations cap");
+  bad((r) => { r.trainingStations[0].movingParts = Array.from(
+    { length: 513 }, (_, i) => ({ id: `b-${i}`, kind: "belt" })); },
+    /movingParts.*512/, "parts cap");
+  bad((r) => { r.ownerPlots[0].slot = 50; }, /slot/, "slot range");
+  bad((r) => { r.ownerPlots[0].label = "<b>{owner}</b>"; },
+    /label/, "label html");
+  bad((r) => { r.ownerPlots[0].board = { x: 0, y: 0 }; },
+    /board\.z/, "board point");
+  bad((r) => { r.ownerPlots[0].radius = -1; }, /radius/, "plot radius");
+  bad((r) => { r.ownerPlots[0].owner = "Mehedi"; },
+    /ownerPlots\[0\]\.owner/, "plot extra key");
+  bad((r) => { r.trainingStations[0].gainPerSec = -2; },
+    /gainPerSec/, "gain negative");
+  bad((r) => { r.trainingStations[0].variable = "a/b"; },
+    /variable/, "variable id");
+  bad((r) => { r.trainingStations[0].facingYawDeg = 1e9; },
+    /facingYawDeg/, "yaw bound");
+  bad((r) => { r.trainingStations[0].movingParts[0].kind = "gear"; },
+    /kind/, "part kind");
+  bad((r) => { r.trainingStations[0].movingParts[0].color = "red"; },
+    /color/, "part color");
+  bad((r) => { r.trainingStations[0].movingParts[1].spokes = 65; },
+    /spokes/, "spokes cap");
+  bad((r) => { r.trainingStations[0].movingParts[1].id = "land0-belt-1"; },
+    /duplicated/, "part id dup");
+});
