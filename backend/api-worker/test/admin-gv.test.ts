@@ -17,9 +17,10 @@ const scene = {
   checkpoints: [], voidY: -20,
 };
 
-async function v1Gv(version = "1.0.0"): Promise<Uint8Array> {
+async function v1Gv(version = "1.0.0",
+    sceneObj: unknown = scene): Promise<Uint8Array> {
   const built = await buildPackage(
-    new Map([["scenes/main.json", JSON.stringify(scene)]]),
+    new Map([["scenes/main.json", JSON.stringify(sceneObj)]]),
     { formatVersion: 1, gameId: "manifest-game", developerId: "dev-1",
       version, engineCompatibility: ">=0.1.0", entryScene: "scenes/main.json",
       maxPlayers: 12, gameMode: "adventure", permissions: [],
@@ -28,12 +29,20 @@ async function v1Gv(version = "1.0.0"): Promise<Uint8Array> {
   return built.bytes;
 }
 
-async function v2Gv(version = "2.0.0"): Promise<Uint8Array> {
+const webpThumb = new Uint8Array(
+  [0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0,
+   0x57, 0x45, 0x42, 0x50, 1, 2, 3, 4]);
+
+async function v2Gv(version = "2.0.0",
+    withThumbnail = false): Promise<Uint8Array> {
   const built = await convertScenePackage({
     gameIdHint: "native-game",
     legacyManifest: { title: "Native Game", version, category: "adventure",
       maxPlayers: 8, entryScene: "scene.json" },
     sceneBytes: new TextEncoder().encode(JSON.stringify(scene)),
+    ...(withThumbnail
+      ? { extraFiles: new Map([["thumbnail.webp", webpThumb]]) }
+      : {}),
   });
   return built.bytes;
 }
@@ -361,3 +370,52 @@ test("updating existing game replaces version; no banner keeps thumbnail", async
   assert.deepEqual(servedJpeg.bytes, jpeg);
   assert.equal(servedJpeg.headers.get("content-type"), "image/jpeg");
 });
+
+test("admin .gv accepts runtime.character tuning, rejects out of range",
+  async () => {
+    const { db, upload, admin } = await setup();
+    const eggScene = { ...scene, runtime: { version: 1,
+      variables: { speedPoints: 0 },
+      character: { walkSpeed: 4.2, sprintSpeed: 6.5, scale: 1,
+        jumpHeight: 1.4, gravity: 22, maxHealth: 150, health: 150,
+        autoJump: false, canSit: true, canProne: false,
+        speedRule: { variable: "speedPoints", perPoint: 0.05,
+          maxSpeed: 18 } } } };
+    const res = await upload(admin, await v1Gv("1.0.0", eggScene),
+      "egg.gv", { title: "Egg Game" });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.published, true);
+    const stored = JSON.parse(
+      db.versions.get(res.data.version.id).scene_json);
+    assert.deepEqual(stored.runtime.character,
+      eggScene.runtime.character);
+    // Out-of-range tuning is refused and publishes nothing new.
+    const badScene = JSON.parse(JSON.stringify(eggScene));
+    badScene.runtime.character.walkSpeed = 99;
+    const bad = await upload(admin, await v1Gv("1.1.0", badScene),
+      "egg.gv", { gameId: res.data.game.id });
+    assert.equal(bad.status, 400);
+    assert.match(bad.data.error, /runtime\.character\.walkSpeed/);
+    assert.equal(db.versions.size, 1);
+    assert.equal(db.games.get(res.data.game.id).current_version_id,
+      res.data.version.id);
+  });
+
+test("only .gv file: embedded thumbnail.webp becomes the banner",
+  async () => {
+    const { db, r2, upload, admin, get } = await setup();
+    // No separate banner field — banner must come from the file.
+    const res = await upload(admin, await v2Gv("2.0.0", true),
+      "native-game.gv", { title: "Native Game" });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    const game = db.games.get(res.data.game.id);
+    assert.match(game.thumbnail_url,
+      new RegExp(`^https://api\\.test/api/games/${game.id}/banner\\?v=[0-9a-f]{12}$`));
+    assert.equal(res.data.game.bannerUrl, game.thumbnail_url);
+    assert.equal(r2.get(`games/${game.id}/banner`)?.contentType,
+      "image/webp");
+    const served = await get(`/api/games/${game.id}/banner`);
+    assert.equal(served.status, 200);
+    assert.deepEqual(served.bytes, webpThumb);
+    assert.equal(served.headers.get("content-type"), "image/webp");
+  });

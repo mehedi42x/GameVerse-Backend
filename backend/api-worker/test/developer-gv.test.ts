@@ -31,12 +31,20 @@ async function v1Gv(version = "1.0.0", sceneObj: unknown = scene,
   return built.bytes;
 }
 
-async function v2Gv(version = "2.0.0"): Promise<Uint8Array> {
+const webpThumb = new Uint8Array(
+  [0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0,
+   0x57, 0x45, 0x42, 0x50, 1, 2, 3, 4]);
+
+async function v2Gv(version = "2.0.0",
+    withThumbnail = false): Promise<Uint8Array> {
   const built = await convertScenePackage({
     gameIdHint: "native-game",
     legacyManifest: { title: "Native Game", version, category: "adventure",
       maxPlayers: 8, entryScene: "scene.json" },
     sceneBytes: new TextEncoder().encode(JSON.stringify(scene)),
+    ...(withThumbnail
+      ? { extraFiles: new Map([["thumbnail.webp", webpThumb]]) }
+      : {}),
   });
   return built.bytes;
 }
@@ -515,3 +523,59 @@ test("admin may use the developer lane and still goes through review", async () 
   assert.equal(db.versions.get(res.data.version.id).status, "in_review");
   assert.equal(db.jobs.size, 1);
 });
+
+test("developer .gv accepts runtime.character, audit zip carries it",
+  async () => {
+    const { db, r2, upload, dev } = await setup();
+    const eggScene = { ...scene, runtime: { version: 1,
+      variables: { speedPoints: 0 },
+      character: { walkSpeed: 4.2, sprintSpeed: 6.5, scale: 1,
+        jumpPower: 8, useJumpPower: true, gravity: 22,
+        maxHealth: 150, health: 150, autoJump: true,
+        canSit: false, canProne: true,
+        speedRule: { variable: "speedPoints", perPoint: 0.05,
+          maxSpeed: 18, appliesTo: "both" } } } };
+    const res = await upload(dev, await v1Gv("1.0.0", eggScene),
+      "egg.gv", { title: "Egg Game" }, { bytes: pngBanner });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    // Still audit-protected: in_review, never live on upload.
+    assert.equal(res.data.published, false);
+    assert.equal(res.data.version.status, "in_review");
+    const version = db.versions.get(res.data.version.id);
+    assert.deepEqual(JSON.parse(version.scene_json).runtime.character,
+      eggScene.runtime.character);
+    const job = db.jobs.get(res.data.audit.jobId);
+    assert.equal(job.version_id, version.id);
+    const auditEntries = readStoredZip(r2.get(job.source_r2_key)!.bytes);
+    assert.deepEqual(
+      JSON.parse(auditEntries.get("scene.json")!).runtime.character,
+      eggScene.runtime.character);
+    // Invalid range: rejected before anything is created/audited.
+    const badScene = JSON.parse(JSON.stringify(eggScene));
+    badScene.runtime.character.speedRule.maxSpeed = 999;
+    const bad = await upload(dev, await v1Gv("1.1.0", badScene),
+      "egg.gv", { gameId: res.data.game.id });
+    assert.equal(bad.status, 400);
+    assert.match(bad.data.error, /speedRule\.maxSpeed/);
+    assert.equal(db.versions.size, 1);
+    assert.equal(db.jobs.size, 1);
+  });
+
+test("only .gv file: embedded thumbnail satisfies new-game banner",
+  async () => {
+    const { db, r2, upload, dev } = await setup();
+    // No title field, no banner field: name/version/banner all
+    // come from the file itself. Still audit-protected.
+    const res = await upload(dev, await v2Gv("2.0.0", true),
+      "native-game.gv");
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.published, false);
+    assert.equal(res.data.version.status, "in_review");
+    const game = db.games.get(res.data.game.id);
+    assert.equal(game.title, "Native Game");
+    assert.match(game.thumbnail_url,
+      new RegExp(`^https://api\\.test/api/games/${game.id}/banner\\?v=[0-9a-f]{12}$`));
+    assert.equal(r2.get(`games/${game.id}/banner`)?.contentType,
+      "image/webp");
+    assert.deepEqual(r2.get(`games/${game.id}/banner`)!.bytes, webpThumb);
+  });

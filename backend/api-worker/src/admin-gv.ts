@@ -36,6 +36,13 @@ export interface AdminGvPackage {
   sceneText: string;
   assetCount: number;
   warnings: string[];
+  /** Banner/thumbnail image embedded in the package itself
+   * (thumbnail.webp/png/jpg or banner.*), magic-byte validated.
+   * Owner rule: uploading only the .gv file must take name,
+   * version AND banner from the file — a separate banner field
+   * is only an override. Null when the package carries none. */
+  embeddedBanner: { bytes: Uint8Array; contentType: string;
+    path: string } | null;
 }
 
 export type AdminGvResult =
@@ -69,6 +76,47 @@ const asPlayers = (v: unknown): number | null =>
   (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 50)
     ? v : null;
 
+
+const EMBEDDED_BANNER_NAMES = [
+  "thumbnail.webp", "thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg",
+  "banner.webp", "banner.png", "banner.jpg", "banner.jpeg",
+  "cover.webp", "cover.png", "cover.jpg", "cover.jpeg",
+];
+
+/**
+ * Find the banner/thumbnail image embedded in the package files.
+ * Root-level thumbnail.* / banner.* / cover.* wins; otherwise any
+ * nested file with one of those basenames. Bytes are magic-byte
+ * validated (extension never trusted); an invalid/oversized
+ * candidate is ignored with a warning, never served.
+ */
+function embeddedBannerFrom(
+  files: Map<string, Uint8Array>, warnings: string[],
+): AdminGvPackage["embeddedBanner"] {
+  const byLower = new Map<string, string>();
+  for (const path of files.keys()) byLower.set(path.toLowerCase(), path);
+  let found: string | undefined;
+  for (const name of EMBEDDED_BANNER_NAMES) {
+    found = byLower.get(name);
+    if (found) break;
+  }
+  if (!found) {
+    for (const [lower, path] of byLower) {
+      const base = lower.split("/").pop() ?? "";
+      if (EMBEDDED_BANNER_NAMES.includes(base)) { found = path; break; }
+    }
+  }
+  if (!found) return null;
+  const bytes = files.get(found)!;
+  const check = validateBannerImage(bytes);
+  if (!check.ok) {
+    warnings.push(
+      `Embedded banner "${found}" ignored: ${check.error}`);
+    return null;
+  }
+  return { bytes, contentType: check.contentType, path: found };
+}
+
 /**
  * Parse + verify an uploaded .gv file. Never throws on bad input.
  * Filename must end .gv (legacy .gvpkg accepted); the container magic /
@@ -99,6 +147,7 @@ export async function parseAdminGvPackage(
     if (!sceneText) {
       return fail(400, `Entry scene "${m.entryScene}" is missing or not UTF-8 JSON`);
     }
+    const warnings = parsed.report.warnings.map((w) => w.message);
     return { ok: true, pkg: {
       formatVersion: 2,
       manifestGameId: asText(m.gameId),
@@ -109,7 +158,8 @@ export async function parseAdminGvPackage(
       entryScene: m.entryScene,
       sceneText,
       assetCount: parsed.assets.length,
-      warnings: parsed.report.warnings.map((w) => w.message),
+      warnings,
+      embeddedBanner: embeddedBannerFrom(parsed.files, warnings),
     } };
   }
 
@@ -134,6 +184,7 @@ export async function parseAdminGvPackage(
     if (!sceneText) {
       return fail(400, `Entry scene "${entryScene}" is missing or not UTF-8 JSON`);
     }
+    const warnings = parsed.report.warnings.map((w) => w.message);
     return { ok: true, pkg: {
       formatVersion: 1,
       manifestGameId: asText(m.gameId),
@@ -144,7 +195,8 @@ export async function parseAdminGvPackage(
       entryScene,
       sceneText,
       assetCount: parsed.fileMeta.length,
-      warnings: parsed.report.warnings.map((w) => w.message),
+      warnings,
+      embeddedBanner: embeddedBannerFrom(parsed.files, warnings),
     } };
   }
 
@@ -161,6 +213,7 @@ export async function parseAdminGvPackage(
       sceneText: new TextDecoder().decode(bytes),
       assetCount: 1,
       warnings: [],
+      embeddedBanner: null,
     } };
   }
   return fail(400, "File is not a valid .gv package (no manifest or scene found)");

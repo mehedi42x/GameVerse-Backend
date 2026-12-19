@@ -6398,6 +6398,12 @@ export default {
         const parsed = await parseAdminGvPackage(bytes, file.name);
         if (!parsed.ok) return reply(fail(parsed.status, parsed.error));
         const pkg = parsed.pkg;
+        // Only-file rule: banner comes from inside the .gv
+        // (thumbnail.webp etc.) when no separate banner was chosen.
+        if (!banner && pkg.embeddedBanner) {
+          banner = { bytes: pkg.embeddedBanner.bytes,
+            contentType: pkg.embeddedBanner.contentType };
+        }
 
         let sceneObj: Record<string, unknown>;
         try {
@@ -6476,7 +6482,7 @@ export default {
         }
         if (isNewGame && !banner) {
           return reply(fail(400,
-            "A banner image is required for a new game (multipart field \"banner\")"));
+            "A banner image is required for a new game (embed thumbnail.webp in the .gv file or send multipart field \"banner\")"));
         }
         const title = formTitle ?? (game ? game.title : null)
           ?? pkg.title as string;
@@ -8690,6 +8696,21 @@ export default {
           const parsed = await parseAdminGvPackage(bytes, file.name);
           if (!parsed.ok) return reply(fail(parsed.status, parsed.error));
           const pkg = parsed.pkg;
+          // Only-file rule: banner comes from inside the .gv
+          // (thumbnail.webp etc.) when no separate banner was
+          // chosen. Without R2 it cannot be stored — publish
+          // still goes ahead (scene fallback) with a warning,
+          // unlike an explicitly chosen banner which fails closed.
+          if (!banner && pkg.embeddedBanner) {
+            if (env.PACKAGES) {
+              banner = { bytes: pkg.embeddedBanner.bytes,
+                contentType: pkg.embeddedBanner.contentType };
+            } else {
+              pkg.warnings.push(
+                "Embedded banner in the .gv file was not stored: "
+                + "R2 PACKAGES binding missing");
+            }
+          }
 
           // Entry scene must be a real, playable scene.
           let sceneObj: Record<string, unknown>;
