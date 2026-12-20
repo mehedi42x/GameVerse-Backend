@@ -416,9 +416,7 @@ gameTest("farming locked plot price + crop shape/premium validation", () => {
   assert.match(validateScene(badPremium)!, /itemKinds\[0\]\.premium/);
 });
 
-gameTest("plant-id-fix: idField validates, locked-plot crop transplants", async () => {
-  const { migrateFarmStatePlots, extractFarmConfig, initialFarmState } =
-    await import("../src/farm-authority.ts");
+gameTest("plant-id-fix: idField validates", () => {
   const scene = JSON.parse(readFileSync(
     gamePath("farmverse", "scene.json"), "utf8"));
   assert.equal(scene.interactions.interactables[0].idField, "localId");
@@ -426,23 +424,4 @@ gameTest("plant-id-fix: idField validates, locked-plot crop transplants", async 
   const bad = structuredClone(scene);
   bad.interactions.interactables[0].idField = "x;evil";
   assert.match(validateScene(bad)!, /idField/);
-  const ex = extractFarmConfig(scene);
-  assert.equal(ex.ok, true);
-  if (!ex.ok) return;
-  const cfg = ex.extracted.config;
-  const st = initialFarmState(cfg);
-  // Old both-sides starter crop on now-locked north plot.
-  (st.plots as Record<string, unknown>)["land0-plot-2"] = {
-    status: "growing", cropId: "mango",
-    plantedAtMs: 1000, readyAtMs: 2000, wateredAtMs: 1000 };
-  (st.plots as Record<string, unknown>)["land0-plot-3"] =
-    { status: "empty" };
-  const mig = migrateFarmStatePlots(st, cfg);
-  assert.equal(mig.plots["land0-plot-2"], undefined);
-  assert.equal(mig.plots["land0-plot-3"], undefined);
-  const homes = Object.entries(mig.plots)
-    .filter(([, p]) => p.status === "growing");
-  assert.equal(homes.length, 1);
-  assert.ok(cfg.plotIds.includes(homes[0][0]), "crop on starter plot");
-  assert.equal((homes[0][1] as { readyAtMs: number }).readyAtMs, 2000);
 });

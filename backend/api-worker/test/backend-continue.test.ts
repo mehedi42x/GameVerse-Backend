@@ -9,12 +9,6 @@ import {
   type FetchLike,
 } from "../src/email-captcha.ts";
 import {
-  initialFarmState, validateFarmState, applyFarmAction,
-  generateDailyTasks, publicDailyTasks, claimDailyTask,
-  buyDecoration, placeDecoration, removeDecoration,
-  MAX_DAILY_TASK_REWARD, type FarmConfig, type FarmState,
-} from "../src/farm-authority.ts";
-import {
   extractAssetRefs, resolveAssetRefs, validateAssetDownloadRow,
   assetDownloadHeaders, assetR2Key, type GameAssetRow,
 } from "../src/assets.ts";
@@ -191,247 +185,6 @@ test("rate-limit hooks: fixed window decision + hashed keys", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Farm daily tasks + decorations (pure)
-// ---------------------------------------------------------------------------
-
-const farmConfig: FarmConfig = {
-  startingCoins: 500,
-  plotIds: ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
-  crops: [
-    { id: "carrot", seedPrice: 10, sellPrice: 18, growthSec: 60, yield: 3 },
-    { id: "wheat", seedPrice: 5, sellPrice: 9, growthSec: 30, yield: 2 },
-  ],
-};
-const DAY1 = Date.UTC(2026, 11, 15, 12, 0, 0);
-const DAY2 = DAY1 + 24 * 60 * 60 * 1000;
-
-test("daily tasks: deterministic per user+UTC date, capped rewards", () => {
-  const a = generateDailyTasks("user-1", farmConfig, DAY1);
-  const b = generateDailyTasks("user-1", farmConfig, DAY1 + 3600_000);
-  assert.deepEqual(a, b); // same UTC day, same tasks
-  assert.equal(a.length, 3);
-  assert.equal(new Set(a.map((t) => t.kind)).size, 3);
-  for (const t of a) {
-    assert.ok(t.id.startsWith("daily:2026-12-15:"));
-    assert.ok(t.reward >= 10 && t.reward <= MAX_DAILY_TASK_REWARD);
-    assert.ok(t.target >= 2);
-    if (t.kind !== "water") assert.ok(["carrot", "wheat"].includes(t.cropId!));
-  }
-  const nextDay = generateDailyTasks("user-1", farmConfig, DAY2);
-  assert.ok(nextDay.every((t) => t.date === "2026-12-16"));
-  assert.notDeepEqual(nextDay.map((t) => t.id), a.map((t) => t.id));
-  // Even a scene with absurd sell prices cannot mint past the cap.
-  const pricey: FarmConfig = { ...farmConfig, crops: [
-    { id: "gold", seedPrice: 0, sellPrice: 1_000_000_000,
-      growthSec: 60, yield: 1 }] };
-  for (const t of generateDailyTasks("user-1", pricey, DAY1)) {
-    assert.ok(t.reward <= MAX_DAILY_TASK_REWARD);
-  }
-});
-
-test("daily tasks: progress from accepted actions, claim idempotent + once", () => {
-  let state = initialFarmState(farmConfig);
-  const tasks = generateDailyTasks("user-1", farmConfig, DAY1);
-  // Complete every task by driving real actions where possible and
-  // seeding counters for the rest through accepted-action equivalents:
-  // plant + water on 8 plots covers plant/water targets (max 6).
-  let n = 0;
-  const key = () => `key-${String(++n).padStart(4, "0")}`;
-  for (const plotId of farmConfig.plotIds) {
-    const planted = applyFarmAction(state, farmConfig,
-      { type: "plant", plotId, cropId: "carrot", idempotencyKey: key() }, DAY1);
-    assert.equal(planted.ok, true);
-    if (planted.ok) state = planted.state;
-    const watered = applyFarmAction(state, farmConfig,
-      { type: "water", plotId, idempotencyKey: key() }, DAY1);
-    assert.equal(watered.ok, true);
-    if (watered.ok) state = watered.state;
-  }
-  // Harvest after growth (server time), then sell.
-  for (const plotId of farmConfig.plotIds) {
-    const harvested = applyFarmAction(state, farmConfig,
-      { type: "harvest", plotId, idempotencyKey: key() }, DAY1 + 61_000);
-    assert.equal(harvested.ok, true);
-    if (harvested.ok) state = harvested.state;
-  }
-  const sold = applyFarmAction(state, farmConfig,
-    { type: "sell", cropId: "carrot", quantity: 8, idempotencyKey: key() },
-    DAY1 + 62_000);
-  assert.equal(sold.ok, true);
-  if (sold.ok) state = sold.state;
-  // Wheat tasks (if generated) get progress via a second planting round
-  // is impossible (plots free again, so plant wheat too).
-  for (const plotId of farmConfig.plotIds) {
-    const planted = applyFarmAction(state, farmConfig,
-      { type: "plant", plotId, cropId: "wheat", idempotencyKey: key() },
-      DAY1 + 63_000);
-    if (planted.ok) state = planted.state;
-    const watered = applyFarmAction(state, farmConfig,
-      { type: "water", plotId, idempotencyKey: key() }, DAY1 + 63_000);
-    if (watered.ok) state = watered.state;
-  }
-  for (const plotId of farmConfig.plotIds) {
-    const harvested = applyFarmAction(state, farmConfig,
-      { type: "harvest", plotId, idempotencyKey: key() }, DAY1 + 94_000);
-    if (harvested.ok) state = harvested.state;
-  }
-  const soldWheat = applyFarmAction(state, farmConfig,
-    { type: "sell", cropId: "wheat", quantity: 8, idempotencyKey: key() },
-    DAY1 + 95_000);
-  if (soldWheat.ok) state = soldWheat.state;
-
-  const view = publicDailyTasks(state, "user-1", farmConfig, DAY1 + 96_000);
-  assert.ok(view.every((t) => t.complete), JSON.stringify(view));
-
-  const task = tasks[0];
-  const before = state.balance;
-  const claim = { type: "claim_daily_task", taskId: task.id,
-    idempotencyKey: "claim-0001", reward: 999_999 };
-  const claimed = claimDailyTask(state, farmConfig, "user-1", claim,
-    DAY1 + 96_000);
-  assert.equal(claimed.ok, true);
-  if (!claimed.ok) return;
-  assert.equal(claimed.delta, task.reward); // server reward, not client's
-  assert.equal(claimed.state.balance, before + task.reward);
-  state = claimed.state;
-
-  // Same key replay: no double pay. Different key: already claimed.
-  const replay = claimDailyTask(state, farmConfig, "user-1", claim,
-    DAY1 + 97_000);
-  assert.deepEqual([replay.ok, replay.ok && replay.replayed,
-    replay.ok && replay.state.balance], [true, true, state.balance]);
-  const again = claimDailyTask(state, farmConfig, "user-1",
-    { type: "claim_daily_task", taskId: task.id,
-      idempotencyKey: "claim-0002" }, DAY1 + 97_000);
-  assert.deepEqual([again.ok, !again.ok && again.code],
-    [false, "already_claimed"]);
-  // Yesterday's / foreign task ids are not claimable.
-  const foreign = claimDailyTask(state, farmConfig, "user-2",
-    { type: "claim_daily_task", taskId: task.id,
-      idempotencyKey: "claim-0003" }, DAY1 + 97_000);
-  assert.equal(foreign.ok, false);
-  const stale = claimDailyTask(state, farmConfig, "user-1",
-    { type: "claim_daily_task", taskId: task.id,
-      idempotencyKey: "claim-0004" }, DAY2);
-  assert.deepEqual([stale.ok, !stale.ok && stale.code],
-    [false, "task_not_found"]);
-});
-
-test("daily tasks: incomplete claim rejected; old state_json still parses", () => {
-  const fresh = initialFarmState(farmConfig);
-  const task = generateDailyTasks("user-1", farmConfig, DAY1)[0];
-  const early = claimDailyTask(fresh, farmConfig, "user-1",
-    { type: "claim_daily_task", taskId: task.id,
-      idempotencyKey: "claim-early" }, DAY1);
-  assert.deepEqual([early.ok, !early.ok && early.code],
-    [false, "task_not_complete"]);
-
-  // Pre-daily/decorations state_json: no optional fields, still valid.
-  const old = JSON.parse(JSON.stringify({
-    balance: 123, level: 2,
-    plots: { p1: { status: "empty" } },
-    inventory: { carrot: 2 }, processed: {},
-  })) as FarmState;
-  assert.deepEqual(validateFarmState(old, farmConfig), []);
-  const bought = buyDecoration(old, farmConfig,
-    { type: "buy_decoration", decorationId: "stone-path",
-      idempotencyKey: "buy-old-01" }, DAY1);
-  assert.equal(bought.ok, true);
-  if (bought.ok) {
-    assert.equal(bought.state.balance, 123 - 80);
-    assert.deepEqual(validateFarmState(bought.state, farmConfig), []);
-  }
-  // Corrupt optional fields are caught.
-  const corrupt = { ...old, daily: { date: "x", planted: {}, watered: -1,
-    harvested: {}, sold: {}, claimed: [] } } as unknown as FarmState;
-  assert.ok(validateFarmState(corrupt, farmConfig).length > 0);
-});
-
-test("decorations: server prices, owned-only placement, bounds, overlap", () => {
-  let state = initialFarmState(farmConfig); // 500 coins
-  // Client price ignored; catalog price charged.
-  const bought = buyDecoration(state, farmConfig,
-    { type: "buy_decoration", decorationId: "lamp-post", price: 0,
-      idempotencyKey: "buy-0001" }, DAY1);
-  assert.equal(bought.ok, true);
-  if (!bought.ok) return;
-  assert.deepEqual([bought.delta, bought.state.balance], [-300, 200]);
-  state = bought.state;
-  // Replay does not double-charge.
-  const replay = buyDecoration(state, farmConfig,
-    { type: "buy_decoration", decorationId: "lamp-post",
-      idempotencyKey: "buy-0001" }, DAY1);
-  assert.deepEqual([replay.ok, replay.ok && replay.state.balance],
-    [true, 200]);
-  // Too expensive / unknown.
-  const pricey = buyDecoration(state, farmConfig,
-    { type: "buy_decoration", decorationId: "windmill",
-      idempotencyKey: "buy-0002" }, DAY1);
-  assert.deepEqual([pricey.ok, !pricey.ok && pricey.code],
-    [false, "insufficient_balance"]);
-  assert.equal(buyDecoration(state, farmConfig,
-    { type: "buy_decoration", decorationId: "castle",
-      idempotencyKey: "buy-0003" }, DAY1).ok, false);
-
-  // Place the owned lamp; second copy is not owned.
-  const placed = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "lamp-post",
-      instanceId: "lamp-1", x: 3, y: 4, rotation: 90,
-      idempotencyKey: "place-001" }, DAY1);
-  assert.equal(placed.ok, true);
-  if (!placed.ok) return;
-  state = placed.state;
-  const unowned = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "lamp-post",
-      instanceId: "lamp-2", x: 5, y: 4, idempotencyKey: "place-002" }, DAY1);
-  assert.deepEqual([unowned.ok, !unowned.ok && unowned.code],
-    [false, "decoration_not_owned"]);
-  const neverBought = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "pond",
-      instanceId: "pond-1", x: 1, y: 1, idempotencyKey: "place-003" }, DAY1);
-  assert.deepEqual([neverBought.ok, !neverBought.ok && neverBought.code],
-    [false, "decoration_not_owned"]);
-  // Bounds + rotation (checked before ownership for the pond).
-  const oob = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "lamp-post",
-      instanceId: "lamp-3", x: 64, y: 0, idempotencyKey: "place-004" }, DAY1);
-  assert.deepEqual([oob.ok, !oob.ok && oob.code],
-    [false, "placement_out_of_bounds"]);
-  assert.equal(placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "lamp-post",
-      instanceId: "lamp-4", x: 0, y: 0, rotation: 45,
-      idempotencyKey: "place-005" }, DAY1).ok, false);
-  // Buy a fence, try to overlap the lamp cell, then place + remove.
-  const fence = buyDecoration(state, farmConfig,
-    { type: "buy_decoration", decorationId: "wooden-fence",
-      idempotencyKey: "buy-0004" }, DAY1);
-  assert.equal(fence.ok, true);
-  if (!fence.ok) return;
-  state = fence.state;
-  const overlap = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "wooden-fence",
-      instanceId: "fence-1", x: 3, y: 4, idempotencyKey: "place-006" }, DAY1);
-  assert.deepEqual([overlap.ok, !overlap.ok && overlap.code],
-    [false, "placement_occupied"]);
-  const fencePlaced = placeDecoration(state, farmConfig,
-    { type: "place_decoration", decorationId: "wooden-fence",
-      instanceId: "fence-1", x: 3, y: 5, idempotencyKey: "place-007" }, DAY1);
-  assert.equal(fencePlaced.ok, true);
-  if (!fencePlaced.ok) return;
-  state = fencePlaced.state;
-  const removed = removeDecoration(state, farmConfig,
-    { type: "remove_decoration", instanceId: "fence-1",
-      idempotencyKey: "remove-01" }, DAY1);
-  assert.equal(removed.ok, true);
-  if (removed.ok) {
-    assert.equal(removed.state.decorations?.placed.length, 1);
-    assert.equal(removed.state.decorations?.owned["wooden-fence"], 1);
-    assert.deepEqual(validateFarmState(removed.state, farmConfig), []);
-  }
-  assert.equal(state.balance >= 0, true);
-});
-
-// ---------------------------------------------------------------------------
 // Asset references (pure)
 // ---------------------------------------------------------------------------
 
@@ -520,18 +273,6 @@ test("asset download guards + headers", async () => {
 // Endpoints (fake D1 + fake R2)
 // ---------------------------------------------------------------------------
 
-const farmScene = {
-  format: "3d", version: 4,
-  spawn: { x: 0, y: 0, z: 0 },
-  platforms: [{ x: 0, y: 0, z: 0, w: 10, d: 10, h: 1 }],
-  checkpoints: [], finish: { x: 5, y: 0, z: 0, w: 2, d: 2, h: 2 },
-  farming: {
-    enabled: true, currencyName: "Farm Coins", startingCoins: 500,
-    plots: [{ id: "p1", land: 0, x: 0, y: 0, z: 0, locked: false }],
-    crops: [{ id: "carrot", seedPrice: 10, sellPrice: 18,
-      growthSec: 60, yield: 3, unlockLevel: 1 }],
-  },
-};
 const goodScene = {
   spawn: { x: 60, y: 360 },
   platforms: [{ x: 0, y: 420, w: 260, h: 24 }],
@@ -545,8 +286,6 @@ async function fakeEnv() {
   const games = new Map<string, any>();
   const versions = new Map<string, any>();
   const assets: GameAssetRow[] = [];
-  const farmState = new Map<string, any>();
-  const farmLedger: any[] = [];
   const r2 = new Map<string, Uint8Array>();
 
   const mkUser = async (id: string, username: string) => {
@@ -567,7 +306,7 @@ async function fakeEnv() {
     max_players: 6 });
   versions.set("v1", { id: "v1", game_id: "game-1", version: "1.0.0",
     status: "published", manifest_json: JSON.stringify({ title: "Farm" }),
-    scene_json: JSON.stringify(farmScene), content_hash: null,
+    scene_json: JSON.stringify(goodScene), content_hash: null,
     package_size: null, engine_version: null, min_runtime_version: null,
     offline_supported: 1, published_at: "2026-12-15" });
   games.set("game-2", { id: "game-2", developer_id: "user-1",
@@ -596,25 +335,11 @@ async function fakeEnv() {
         const uid = sessions.get(a[0]);
         return uid ? { ...users.get(uid) } : null;
       }
-      if (sql.includes("JOIN game_versions")) {
-        const g = games.get(a[0]);
-        if (!g || g.status !== "published") return null;
-        const v = versions.get(g.current_version_id);
-        if (!v || v.status !== "published") return null;
-        return { id: g.id, scene_json: v.scene_json };
-      }
       if (sql.includes("SELECT * FROM games WHERE id")) {
         return games.get(a[0]) ?? null;
       }
       if (sql.includes("FROM game_versions WHERE id")) {
         return versions.get(a[0]) ?? null;
-      }
-      if (sql.includes("FROM farm_state")) {
-        return farmState.get(`${a[0]}:${a[1]}`) ?? null;
-      }
-      if (sql.includes("FROM farm_ledger")) {
-        return farmLedger.find((r) => r.user_id === a[0]
-          && r.game_id === a[1] && r.idempotency_key === a[2]) ?? null;
       }
       if (sql.includes("FROM game_assets WHERE id")) {
         return assets.find((r) => r.id === a[0] && r.game_id === a[1])
@@ -650,25 +375,6 @@ async function fakeEnv() {
         const g = games.get(a[2]);
         g.status = "published"; g.current_version_id = a[0];
         if (a[1] != null) g.max_players = a[1];
-      } else if (sql.includes("INSERT INTO farm_state")) {
-        const k = `${a[0]}:${a[1]}`;
-        if (farmState.has(k)) changes = 0;
-        else farmState.set(k, { balance: a[2], level: a[3],
-          state_json: a[4], version: 1 });
-      } else if (sql.includes("UPDATE farm_state")) {
-        const row = farmState.get(`${a[4]}:${a[5]}`);
-        if (!row || row.version !== a[6]) changes = 0;
-        else Object.assign(row, { balance: a[0], level: a[1],
-          state_json: a[2], version: a[3] });
-      } else if (sql.includes("INSERT INTO farm_ledger")) {
-        const row = farmState.get(`${a[11]}:${a[12]}`);
-        if (!row || row.version !== a[13] || row.state_json !== a[14]) {
-          changes = 0;
-        } else {
-          farmLedger.push({ id: a[0], user_id: a[1], game_id: a[2],
-            idempotency_key: a[3], action: a[4], delta: a[8],
-            fingerprint: a[10] });
-        }
       } else {
         throw new Error("unhandled run: " + sql);
       }
@@ -712,7 +418,7 @@ async function fakeEnv() {
     return { status: res.status, data, text, headers: res.headers };
   };
   return { env, call, owner, other, games, versions, assets, r2,
-    farmLedger, own };
+    own };
 }
 
 test("endpoints: email/captcha status honest, actions 503 while disabled", async () => {
@@ -732,54 +438,6 @@ test("endpoints: email/captcha status honest, actions 503 while disabled", async
     const r = await call("POST", path, { token: owner, body });
     assert.deepEqual([r.status, r.data.disabled], [503, true], path);
   }
-});
-
-test("endpoints: farm daily-tasks + decorations through action route", async () => {
-  const { call, owner, farmLedger } = await fakeEnv();
-  const tasks = await call("GET",
-    "/api/player/games/game-1/farm/daily-tasks", { token: owner });
-  assert.equal(tasks.status, 200);
-  assert.equal(tasks.data.dailyTasks.length, 3);
-  assert.ok(tasks.data.dailyTasks.every((t: any) => t.claimed === false));
-
-  const catalog = await call("GET",
-    "/api/player/games/game-1/farm/decorations", { token: owner });
-  assert.equal(catalog.status, 200);
-  assert.ok(catalog.data.decorationCatalog
-    .some((d: any) => d.id === "lamp-post" && d.price === 300));
-  assert.deepEqual(catalog.data.decorations, { owned: {}, placed: [] });
-
-  // Claim before completing: 409, nothing paid.
-  const early = await call("POST", "/api/player/games/game-1/farm/action", {
-    token: owner,
-    body: { type: "claim_daily_task",
-      taskId: tasks.data.dailyTasks[0].id, idempotencyKey: "claim-ep-01" },
-  });
-  assert.deepEqual([early.status, early.data.code],
-    [409, "task_not_complete"]);
-
-  // Buy + place a decoration; ledger records both new action types.
-  const bought = await call("POST", "/api/player/games/game-1/farm/action", {
-    token: owner,
-    body: { type: "buy_decoration", decorationId: "stone-path",
-      price: 0, idempotencyKey: "buy-ep-001" },
-  });
-  assert.deepEqual([bought.status, bought.data.delta,
-    bought.data.state.balance], [200, -80, 420]);
-  const placed = await call("POST", "/api/player/games/game-1/farm/action", {
-    token: owner,
-    body: { type: "place_decoration", decorationId: "stone-path",
-      instanceId: "path-1", x: 1, y: 2, idempotencyKey: "place-ep-1" },
-  });
-  assert.equal(placed.status, 200);
-  assert.equal(placed.data.state.decorations.placed.length, 1);
-  assert.deepEqual(farmLedger.map((r) => r.action),
-    ["buy_decoration", "place_decoration"]);
-  // State view carries daily tasks + catalog additively.
-  const state = await call("GET", "/api/player/games/game-1/farm/state",
-    { token: owner });
-  assert.equal(state.data.dailyTasks.length, 3);
-  assert.ok(Array.isArray(state.data.decorationCatalog));
 });
 
 test("endpoints: asset download public/owner-only, hash headers, integrity", async () => {

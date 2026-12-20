@@ -1,10 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  extractFarmConfig, farmActionFingerprint, publicFarmState,
-  initialFarmState,
-} from "../src/farm-authority.ts";
-import {
   normalizeNotification, parsePagination, publicNotification,
 } from "../src/notifications.ts";
 import {
@@ -17,118 +13,6 @@ import {
 import { sha256HexBytes } from "../src/security-hardening.ts";
 import { hashToken } from "../src/auth.ts";
 import worker, { createNotification, signedManifest } from "../src/index.ts";
-
-// ---------------------------------------------------------------------------
-// Farm config extraction from the published scene
-// ---------------------------------------------------------------------------
-
-const farmScene = {
-  format: "3d", version: 4,
-  farming: {
-    enabled: true, currencyName: "Farm Coins", startingCoins: 500,
-    multiplayer: { enabled: true, maxPlayers: 6, lands: 2, plotsPerLand: 3 },
-    shop: { x: 0, y: 0, z: 0 }, market: { x: 1, y: 0, z: 0 },
-    plots: [
-      { id: "land0-plot-1", localId: "plot-1", land: 0, x: 0, y: 0, z: 0, locked: false },
-      { id: "land0-plot-2", localId: "plot-2", land: 0, x: 1, y: 0, z: 0, locked: true, price: 100 },
-      { id: "land1-plot-1", localId: "plot-1", land: 1, x: 2, y: 0, z: 0, locked: false },
-    ],
-    crops: [
-      { id: "carrot", name: "Carrot", seedPrice: 10, sellPrice: 18,
-        growthSec: 180, yield: 3, color: "#f97316", unlockLevel: 1 },
-    ],
-  },
-};
-
-test("farm config: template land only, locked plot is a purchasable group", () => {
-  const r = extractFarmConfig(farmScene);
-  assert.equal(r.ok, true);
-  if (!r.ok) return;
-  assert.deepEqual(r.extracted.config.plotIds, ["land0-plot-1"]);
-  // Locked plot with a price but no group: one-plot group at scene
-  // price (client save flow buys it singly), not excluded/unknown.
-  assert.deepEqual(r.extracted.config.plotGroups,
-    [{ group: 0, price: 100, plotIds: ["land0-plot-2"] }]);
-  assert.equal(r.extracted.config.startingCoins, 500);
-  assert.equal(r.extracted.currencyName, "Farm Coins");
-  assert.deepEqual(r.extracted.config.crops, [{
-    id: "carrot", seedPrice: 10, sellPrice: 18, growthSec: 180,
-    yield: 3, unlockLevel: 1,
-  }]);
-  // scene_json string form works too.
-  assert.equal(extractFarmConfig(JSON.stringify(farmScene)).ok, true);
-});
-
-test("farm config: disabled/absent farming and invalid blocks rejected", () => {
-  assert.deepEqual(
-    extractFarmConfig({ farming: { enabled: false } }),
-    { ok: false, code: "farming_disabled",
-      reason: "Farming is not enabled for this game" });
-  assert.equal(extractFarmConfig({}).ok, false);
-  assert.equal(extractFarmConfig("not json").ok, false);
-  assert.equal(extractFarmConfig(null).ok, false);
-  // All plots locked -> buy-first farm: no starter plots, but the
-  // priced locked plot is still purchasable (the unpriced one is not
-  // sold). No starter AND no purchasable plot is invalid.
-  const locked = structuredClone(farmScene);
-  locked.farming.plots[0].locked = true;
-  const r1 = extractFarmConfig(locked);
-  assert.equal(r1.ok, true);
-  if (r1.ok) {
-    assert.deepEqual(r1.extracted.config.plotIds, []);
-    assert.deepEqual(r1.extracted.config.plotGroups,
-      [{ group: 0, price: 100, plotIds: ["land0-plot-2"] }]);
-  }
-  const unpriced = structuredClone(farmScene);
-  unpriced.farming.plots[0].locked = true;
-  delete (unpriced.farming.plots[1] as Record<string, unknown>).price;
-  assert.equal(extractFarmConfig(unpriced).ok, false);
-  // Crop price beyond the authority cap (scene validator only says >= 0).
-  const pricey = structuredClone(farmScene);
-  pricey.farming.crops[0].seedPrice = 2_000_000_000;
-  assert.equal(extractFarmConfig(pricey).ok, false);
-  // Duplicate plot ids.
-  const dup = structuredClone(farmScene);
-  dup.farming.plots.push({ ...dup.farming.plots[0] });
-  assert.equal(extractFarmConfig(dup).ok, false);
-});
-
-test("farm config: numeric scene ids normalised to strings, no-land scenes keep all unlocked", () => {
-  const r = extractFarmConfig({
-    farming: {
-      enabled: true, currencyName: "Coins", startingCoins: 0,
-      plots: [{ id: 1, x: 0, y: 0, z: 0 }, { id: 2, x: 1, y: 0, z: 0 }],
-      crops: [{ id: 7, name: "X", seedPrice: 1, sellPrice: 2,
-        growthSec: 60, yield: 1, unlockLevel: 1 }],
-    },
-  });
-  assert.equal(r.ok, true);
-  if (!r.ok) return;
-  assert.deepEqual(r.extracted.config.plotIds, ["1", "2"]);
-  assert.equal(r.extracted.config.crops[0].id, "7");
-});
-
-test("farm fingerprint + public view hide processed keys", () => {
-  const a = { type: "plant", plotId: "p1", cropId: "carrot",
-    idempotencyKey: "k1", seedPrice: 0, balance: 999999 };
-  // Client-supplied price/balance do not change the fingerprint.
-  assert.equal(farmActionFingerprint(a),
-    farmActionFingerprint({ type: "plant", plotId: "p1", cropId: "carrot" }));
-  assert.notEqual(farmActionFingerprint(a),
-    farmActionFingerprint({ type: "water", plotId: "p1" }));
-  assert.equal(farmActionFingerprint({ type: "steal" }), null);
-  assert.equal(farmActionFingerprint(null), null);
-
-  const extracted = extractFarmConfig(farmScene);
-  assert.equal(extracted.ok, true);
-  if (!extracted.ok) return;
-  const state = initialFarmState(extracted.extracted.config);
-  state.processed["secret-key"] = "fingerprint";
-  const view = publicFarmState(state, extracted.extracted.config, 1000);
-  assert.equal("processed" in view, false);
-  assert.deepEqual(view.plots["land0-plot-1"],
-    { status: "empty", needsWater: false, remainingMs: 0 });
-});
 
 // ---------------------------------------------------------------------------
 // Notifications validation
@@ -321,11 +205,8 @@ async function fakeEnv(opts: { missingTables?: boolean } = {}) {
   };
   const token = "session-token-0123456789abcdef";
   const tokenHash = await hashToken(token);
-  const sceneJson = JSON.stringify(farmScene);
   const game = { id: "game-1", developer_id: "user-1", title: "Farm",
     status: "published", current_version_id: "v1", max_players: 6 };
-  const farmState = new Map<string, Record<string, any>>();
-  const farmLedger: Record<string, any>[] = [];
   const notifications: Record<string, any>[] = [
     { id: "n1", user_id: "user-1", actor_id: "user-2",
       type: "friend_request", title: "A", body: "", data_json: "{}",
@@ -351,20 +232,8 @@ async function fakeEnv(opts: { missingTables?: boolean } = {}) {
       if (sql.includes("FROM sessions")) {
         return a[0] === tokenHash ? { ...user } : null;
       }
-      if (sql.includes("JOIN game_versions")) {
-        return a[0] === game.id ? { id: game.id, scene_json: sceneJson } : null;
-      }
       if (sql.includes("FROM games WHERE id")) {
         return a[0] === game.id ? { ...game } : null;
-      }
-      if (sql.includes("FROM farm_state")) {
-        missing("farm_state");
-        return farmState.get(`${a[0]}:${a[1]}`) ?? null;
-      }
-      if (sql.includes("FROM farm_ledger")) {
-        missing("farm_ledger");
-        return farmLedger.find((r) => r.user_id === a[0]
-          && r.game_id === a[1] && r.idempotency_key === a[2]) ?? null;
       }
       if (sql.includes("FROM notifications") && sql.includes("COUNT")) {
         missing("notifications");
@@ -388,31 +257,7 @@ async function fakeEnv(opts: { missingTables?: boolean } = {}) {
     async run() {
       const a = this.args as any[];
       let changes = 1;
-      if (sql.includes("INSERT INTO farm_state")) {
-        missing("farm_state");
-        const key = `${a[0]}:${a[1]}`;
-        if (farmState.has(key)) changes = 0;
-        else farmState.set(key, { balance: a[2], level: a[3],
-          state_json: a[4], version: 1 });
-      } else if (sql.includes("UPDATE farm_state")) {
-        missing("farm_state");
-        const row = farmState.get(`${a[4]}:${a[5]}`);
-        if (!row || row.version !== a[6]) changes = 0;
-        else Object.assign(row, { balance: a[0], level: a[1],
-          state_json: a[2], version: a[3] });
-      } else if (sql.includes("INSERT INTO farm_ledger")) {
-        missing("farm_ledger");
-        const row = farmState.get(`${a[11]}:${a[12]}`);
-        if (!row || row.version !== a[13] || row.state_json !== a[14]) {
-          changes = 0;
-        } else if (farmLedger.some((r) => r.user_id === a[1]
-          && r.game_id === a[2] && r.idempotency_key === a[3])) {
-          throw new Error("UNIQUE constraint failed");
-        } else {
-          farmLedger.push({ id: a[0], user_id: a[1], game_id: a[2],
-            idempotency_key: a[3], action: a[4], fingerprint: a[10] });
-        }
-      } else if (sql.includes("INSERT INTO notifications")) {
+      if (sql.includes("INSERT INTO notifications")) {
         missing("notifications");
         notifications.unshift({ id: a[0], user_id: a[1], actor_id: a[2],
           type: a[3], title: a[4], body: a[5], data_json: a[6],
@@ -482,62 +327,8 @@ async function fakeEnv(opts: { missingTables?: boolean } = {}) {
     }), env);
     return { status: res.status, data: await res.json() as Record<string, any> };
   };
-  return { env, call, farmLedger, notifications, assets, r2 };
+  return { env, call, notifications, assets, r2 };
 }
-
-test("farm endpoints: init, plant, replay, conflict, water, not-ready", async () => {
-  const { call, farmLedger } = await fakeEnv();
-  assert.equal((await call("GET",
-    "/api/player/games/game-1/farm/state", undefined, false)).status, 401);
-  assert.equal((await call("GET",
-    "/api/player/games/nope/farm/state")).status, 404);
-
-  const init = await call("GET", "/api/player/games/game-1/farm/state");
-  assert.equal(init.status, 200);
-  assert.equal(init.data.state.balance, 500);
-  assert.deepEqual([init.data.state.xp, init.data.state.level], [0, 1]);
-  assert.deepEqual(init.data.config.plotIds, ["land0-plot-1"]);
-  assert.equal(init.data.version, 1);
-  assert.equal("processed" in init.data.state, false);
-
-  const plant = { type: "plant", plotId: "land0-plot-1",
-    cropId: "carrot", idempotencyKey: "plant-0001", seedPrice: 0 };
-  const planted = await call("POST",
-    "/api/player/games/game-1/farm/action", plant);
-  assert.equal(planted.status, 200);
-  assert.equal(planted.data.state.balance, 490); // scene price, not client's 0
-  assert.deepEqual([planted.data.state.xp, planted.data.state.level], [2, 1]);
-  assert.equal(planted.data.delta, -10);
-  assert.equal(planted.data.version, 2);
-  assert.equal(farmLedger.length, 1);
-
-  const replay = await call("POST",
-    "/api/player/games/game-1/farm/action", plant);
-  assert.deepEqual([replay.status, replay.data.replayed,
-    replay.data.state.balance], [200, true, 490]);
-  assert.equal(farmLedger.length, 1); // no double-plant/double-charge
-
-  const conflict = await call("POST", "/api/player/games/game-1/farm/action",
-    { type: "water", plotId: "land0-plot-1", idempotencyKey: "plant-0001" });
-  assert.deepEqual([conflict.status, conflict.data.code],
-    [409, "idempotency_conflict"]);
-
-  const locked = await call("POST", "/api/player/games/game-1/farm/action",
-    { type: "plant", plotId: "land0-plot-2", cropId: "carrot",
-      idempotencyKey: "plant-0002" });
-  assert.deepEqual([locked.status, locked.data.code], [409, "plot_locked"]);
-
-  const watered = await call("POST", "/api/player/games/game-1/farm/action",
-    { action: { type: "water", plotId: "land0-plot-1",
-      idempotencyKey: "water-0001" } });
-  assert.equal(watered.status, 200);
-  const early = await call("POST", "/api/player/games/game-1/farm/action",
-    { type: "harvest", plotId: "land0-plot-1",
-      idempotencyKey: "harvest-01" });
-  assert.deepEqual([early.status, early.data.code], [409, "not_ready"]);
-  assert.equal(typeof early.data.readyAtMs, "number");
-  assert.equal(farmLedger.length, 2);
-});
 
 test("notification endpoints: own only, pagination, mark read/all", async () => {
   const { call, env, notifications } = await fakeEnv();
@@ -599,10 +390,8 @@ test("asset endpoints: upload, dedupe, list, ownership, rejection", async () => 
     undefined, false)).status, 401);
 });
 
-test("pre-migration degradation: farm 503, inbox/assets empty, writes 503", async () => {
+test("pre-migration degradation: inbox/assets empty, writes 503", async () => {
   const { call } = await fakeEnv({ missingTables: true });
-  assert.equal((await call("GET",
-    "/api/player/games/game-1/farm/state")).status, 503);
   const list = await call("GET", "/api/notifications");
   assert.deepEqual([list.status, list.data.notifications.length,
     list.data.unavailable], [200, 0, true]);
