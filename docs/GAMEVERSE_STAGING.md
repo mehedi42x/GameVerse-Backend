@@ -48,7 +48,7 @@ wrangler d1 migrations apply DB --env staging --remote
 ```
 
 This applies `database/migrations/*.sql` (through the latest, e.g.
-`0018_farm_daily_decorations.sql`) to `gameverse-staging` only. The
+`0026_drop_farm_authority.sql`) to `gameverse-staging` only. The
 `--env staging` flag is what keeps this off production — double-check
 it before pressing enter. Migrations are additive; never edit an
 already-applied migration file.
@@ -91,7 +91,7 @@ curl "$BASE/api/auth/email-captcha/status"
 
 # Register a throwaway staging-only account, then check /api/me,
 # developer enablement, game create/deploy/publish, package download,
-# farm state/daily-tasks, and asset upload/download with that account.
+# and asset upload/download with that account.
 curl -X POST "$BASE/api/auth/register" -H 'content-type: application/json' \
   -d '{"email":"staging-test@example.com","username":"StagingTest","password":"<staging-only-password>"}'
 ```
@@ -104,8 +104,8 @@ Checklist:
 - [ ] Create + deploy + publish a test game; package manifest/download
       work; asset upload + `assetRefs` deploy + asset download verify
       (`x-content-sha256` matches the bytes).
-- [ ] Farm: state loads, plant/water, `GET .../farm/daily-tasks`,
-      decoration buy/place via `POST .../farm/action`.
+- [ ] Save: `GET/PUT /api/player/games/:id/save` round-trips
+      (the only progress storage; no farm/growGrid authority routes).
 - [ ] Confirm the staging D1 has only staging test data and production
       was not written to.
 
