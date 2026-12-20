@@ -15,7 +15,6 @@
 ./backend/api-worker/src/auth.ts
 ./backend/api-worker/src/clogic.ts
 ./backend/api-worker/src/email-captcha.ts
-./backend/api-worker/src/farm-authority.ts
 ./backend/api-worker/src/index.ts
 ./backend/api-worker/src/mfa.ts
 ./backend/api-worker/src/monetization.ts
@@ -119,6 +118,10 @@
 ./database/migrations/0020_audit_jobs.sql
 ./database/migrations/0021_auditor_expanded.sql
 ./database/migrations/0022_publish_gate.sql
+./database/migrations/0023_game_datastores.sql
+./database/migrations/0024_game_server_scripts.sql
+./database/migrations/0025_save_fresh_start.sql
+./database/migrations/0026_drop_farm_authority.sql
 ./database/seed/seed.sql
 ./docs/AUDITOR_FLOW.md
 ./docs/COMPATIBILITY.md

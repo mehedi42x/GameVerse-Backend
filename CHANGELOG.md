@@ -3,6 +3,33 @@
 Per-module entries; tag `<module>/v<version>` (see docs/VERSIONING.md).
 
 ## Unreleased
+- Removed the unused server-authoritative growGrid endpoint layer
+  (GET/POST /api/player/games/:id/systems/growGrid/* and legacy
+  /farm/*, backend/api-worker/src/farm-authority.ts): no Android or
+  Web client calls it, and all farm_state/farm_ledger rows were
+  already deleted (migration 0025). New migration
+  0026_drop_farm_authority.sql drops both tables — prepared locally,
+  NOT applied to live D1 and NOT deployed; needs Mehedi's explicit
+  deploy approval. The generic scene.systems.growGrid declaration
+  (validation + legacy scene.farming alias) and the generic save
+  system (player_game_saves) are unchanged.
+- Package encryption (format v2.1): game-package buildNativePackage
+  encrypt option + parseNativePackage kek/cek options
+  (ChaCha20-Poly1305, HKDF-SHA256, wrapped per-package content key,
+  Ed25519 signer verification), byte-compatible with gvpack.py and
+  the C++ reader. Plaintext packages unchanged. Server KEK secret
+  provisioning + CEK delivery to the app are the remaining wiring
+  (GameVerse-Tools docs/PACKAGE_ENCRYPTION.md).
+- Developer character schema (scene.runtime.character) expanded
+  Roblox-style: walkSpeed/sprintSpeed/scale/design/animations plus
+  jumpHeight, jumpPower/useJumpPower, gravity (positive magnitude),
+  maxHealth/health, autoJump/canSit/canProne and a bounded dynamic
+  speedRule {variable, perPoint, baseSpeed?, maxSpeed (required),
+  appliesTo?} for Egg-style speed training. One shared strict
+  validator (shared-types validateRuntimeCharacter) gates Studio
+  deploy, developer .gv upload and admin .gv upload; model/rig/
+  movement/controls/protected asset paths stay rejected and every
+  number is range-bounded.
 - Developer .gv upload: POST /api/developer/gv-upload (any
   developer_enabled user; admins too) accepts a compiled .gv but
   never publishes it directly — the version lands in_review (new
