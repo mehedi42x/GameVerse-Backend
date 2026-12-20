@@ -216,3 +216,26 @@ test("out-of-range design / chaseBoost rejected, unknown keys too", () => {
   bad({ design: { ...design, spikes: 2 } }, /design\.spikes/);
   bad({ design: "wolf" }, /design must be an object/);
 });
+
+test("declared progression rolls/ladder validate, bad shapes rejected", () => {
+  const good = carryQuest({
+    mutations: [{ id: "golden", name: "Golden", color: "#ffd700",
+      incomeMultiplier: 2, chance: 0.02 }],
+    petSizes: [{ id: "big", name: "Big", multiplier: 2, chance: 0.15,
+      scale: 1.3 }],
+    dailyRewards: [100, 250, 500],
+    carryStyle: "twoHandFront",
+  });
+  assert.equal(validateScene(scene(good)), null);
+  const bad = (extra: Record<string, unknown>, re: RegExp) =>
+    assert.match(validateScene(scene(carryQuest(extra)))!, re);
+  bad({ mutations: [{ id: "x", name: "X", chance: 2, multiplier: 2 }] },
+    /mutations\[0\]/);
+  bad({ mutations: [{ id: "x", name: "X", chance: 0.1, multiplier: 1001 }] },
+    /multiplier/);
+  bad({ petSizes: [{ id: "x", name: "X", chance: 0.1, multiplier: 2,
+    scale: 9 }] }, /scale/);
+  bad({ dailyRewards: [-5] }, /dailyRewards/);
+  bad({ dailyRewards: [] }, /dailyRewards/);
+  bad({ carryStyle: "overhead" }, /carryStyle/);
+});

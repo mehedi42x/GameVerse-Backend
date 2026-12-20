@@ -243,7 +243,7 @@ export const CHARACTER_DESIGN_TEXTURES = [
 ] as const;
 export const MAX_CHARACTER_DESIGN_PARTS = 64;
 export const MAX_CHARACTER_ANIMATIONS = 64;
-export const MAX_ACTION_BUTTONS = 64;
+export const MAX_ACTION_BUTTONS = 1; // one contextual button (owner 2026-12-19)
 /** Inclusive [min, max] bounds for character animation tuning. */
 export const CHARACTER_ANIMATION_RANGES = {
   speed: [0.25, 3], bob: [0, 0.3], lean: [-45, 45],
@@ -421,10 +421,16 @@ export function validateCharacterAnimations(v: unknown): string | null {
     }
     if (!declRecord(raw)) return `${at}.${name} must be an object`;
     for (const key of Object.keys(raw)) {
-      if (!(key in CHARACTER_ANIMATION_RANGES)) {
+      if (!(key in CHARACTER_ANIMATION_RANGES) && key !== "pose") {
         return `${at}.${name}.${key} is not part of the character `
-          + "animation schema (speed, bob, lean, spin, duration)";
+          + "animation schema (speed, bob, lean, spin, duration, pose)";
       }
+    }
+    // Platform pose-library overlay name; only "aim" exists (upper
+    // body, generic -- no held-item concept in the app).
+    if (raw.pose !== undefined && raw.pose !== "aim") {
+      return `${at}.${name}.pose must be "aim" (the only platform `
+        + "pose-library overlay)";
     }
     for (const [field, [lo, hi]] of Object.entries(CHARACTER_ANIMATION_RANGES)) {
       if (raw[field] !== undefined && !declNum(raw[field], lo, hi)) {

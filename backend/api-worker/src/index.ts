@@ -1450,7 +1450,7 @@ export const CARRY_QUEST_KEYS = [
   "enabled", "legacySaveKey", "legacyStateKeys", "labels", "currencyName",
   "startingCoins",
   "safeZone", "zones", "sources", "agents", "variants", "upgrades", "reset",
-  "collection",
+  "collection", "mutations", "petSizes", "dailyRewards", "carryStyle",
 ] as const;
 /** carryQuest.collection caps (catalog may hold 100+ entries). */
 export const MAX_COLLECTION_ENTRIES = 256;
@@ -2174,6 +2174,43 @@ function validateCarryQuest(g: Record<string, unknown>, p: CarryPaths): string |
   const safeExtra = validateExtras(g.safeZone, ["x", "y", "z", "r", "radius"],
     p.safeZone);
   if (safeExtra) return safeExtra;
+  // Declared progression rolls/ladder (kernel-executed): bounded,
+  // fail-closed like collection.
+  for (const key of ["mutations", "petSizes"] as const) {
+    const list = g[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.length > 32) {
+      return `${p.root}.${key} must be an array of at most 32`;
+    }
+    for (const [i, raw] of list.entries()) {
+      const at = `${p.root}.${key}[${i}]`;
+      if (!isRecord(raw) || !sysStr(raw.id, 64) || !sysStr(raw.name, 64)
+        || !isNum(raw.chance) || raw.chance < 0 || raw.chance > 1) {
+        return `${at} invalid`;
+      }
+      const mult = raw.incomeMultiplier ?? raw.multiplier;
+      if (!isNum(mult) || mult < 0 || mult > 1000) {
+        return `${at}.multiplier must be 0-1000`;
+      }
+      if (raw.scale !== undefined
+        && (!isNum(raw.scale) || raw.scale < 0.3 || raw.scale > 5)) {
+        return `${at}.scale must be 0.3-5`;
+      }
+      const extra = validateExtras(raw,
+        ["id", "name", "color", "chance", "multiplier",
+         "incomeMultiplier", "scale"], at);
+      if (extra) return extra;
+    }
+  }
+  if (g.dailyRewards !== undefined
+    && (!Array.isArray(g.dailyRewards) || g.dailyRewards.length < 1
+      || g.dailyRewards.length > 31
+      || g.dailyRewards.some((d) => !isNum(d) || d < 0 || d > 1e12))) {
+    return `${p.root}.dailyRewards must be 1-31 non-negative numbers`;
+  }
+  if (g.carryStyle !== undefined && g.carryStyle !== "twoHandFront") {
+    return `${p.root}.carryStyle must be "twoHandFront"`;
+  }
   return validateCollection(g.collection, p.collection);
 }
 
@@ -3452,9 +3489,9 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       const at = `scene.runtime.trainingStations[${i}]`;
       if (!isRecord(station)) return `${at} must be an object`;
       for (const key of Object.keys(station)) {
-        if (!["id", "slot", "point", "radius", "variable", "gainPerSec",
-          "baseVisualSpeed", "visualSpeedPerPoint", "maxVisualSpeed",
-          "facingYawDeg", "movingParts"].includes(key)) {
+        if (!["id", "slot", "ownSlotOnly", "point", "radius", "variable",
+          "gainPerSec", "baseVisualSpeed", "visualSpeedPerPoint",
+          "maxVisualSpeed", "facingYawDeg", "movingParts"].includes(key)) {
           return `${at}.${key} is not part of the training station schema `
             + "(id, slot, point, radius, variable, gainPerSec, "
             + "baseVisualSpeed, visualSpeedPerPoint, maxVisualSpeed, "
@@ -3466,6 +3503,10 @@ export function validateSceneRuntime(runtime: unknown): string | null {
       seen.add(station.id);
       const slotErr = rtSlot(station.slot, `${at}.slot`);
       if (slotErr) return slotErr;
+      if (station.ownSlotOnly !== undefined
+        && typeof station.ownSlotOnly !== "boolean") {
+        return `${at}.ownSlotOnly must be boolean`;
+      }
       if (station.point !== undefined) {
         const err = rtPoint(station.point, `${at}.point`);
         if (err) return err;
